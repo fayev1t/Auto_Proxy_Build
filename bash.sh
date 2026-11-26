@@ -7,7 +7,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
 用法：sudo bash bash.sh [--address 公网地址] [--port UDP端口] [--sni 证书名称]
 交互安装 sing-box 上游代理。支持 Debian/Ubuntu、systemd、amd64/arm64。
-会检查依赖、备份旧安装，并询问旧配置清理、凭据复用、HY2 端口 IP 白名单和是否开启系统 TCP BBR。
+会检查依赖、备份旧安装，并询问旧配置清理、凭据复用、HY2 端口 IP 白名单、是否开启系统 TCP BBR 和是否调大 UDP 缓冲区。
 HELP
   exit 0
 fi
@@ -231,7 +231,7 @@ def json_bytes(value: dict) -> bytes:
 def load_config(path: Path) -> dict:
     if not path.exists():
         return {
-            "log": {"level": "info", "timestamp": True},
+            "log": {"level": "warn", "timestamp": True},
             "inbounds": [],
             "outbounds": [{"type": "direct", "tag": "out-direct"}],
             "route": {
@@ -1087,14 +1087,31 @@ SYSCTL_DIRS = (
     "/lib/sysctl.d",
 )
 VENDOR_SYSCTL_DIRS = ("/usr/lib/sysctl.d", "/lib/sysctl.d")
+UDP_BUFFER_FILE = "/etc/sysctl.d/99-zz-auto-proxy-udp-buffer.conf"
+# quic-go asks for about 7 MiB socket buffers; the kernel default caps them at 208 KiB.
+UDP_BUFFER_SIZE = 7500000
+UDP_BUFFER_KEYS = ("net.core.rmem_max", "net.core.wmem_max")
+UDP_BUFFER_HEADER = (
+    "# Managed by auto_proxy bash.sh: room for the HY2 (QUIC) UDP socket buffers.\n"
+    "# Delete this file to undo after the next reboot.\n"
+)
 
 
 def proc_sys(layout: Layout, key: str) -> Path:
     return layout.at("/proc/sys/" + key.replace(".", "/"))
 
 
-def boot_sysctl(layout: Layout, skip: Path | None = None) -> dict[str, tuple[str, Path]]:
-    """The value systemd-sysctl applies at boot for each BBR key, and the file setting it."""
+def as_int(value: str | None) -> int:
+    try:
+        return int(value or 0)
+    except ValueError:
+        return 0
+
+
+def boot_sysctl(
+    layout: Layout, skip: Path | None = None, keys=tuple(BBR_SETTINGS)
+) -> dict[str, tuple[str, Path]]:
+    """The value systemd-sysctl applies at boot for each key, and the file setting it."""
     files: dict[str, Path] = {}
     for directory in SYSCTL_DIRS:
         folder = layout.at(directory)
@@ -1115,7 +1132,7 @@ def boot_sysctl(layout: Layout, skip: Path | None = None) -> dict[str, tuple[str
                 continue
             pattern, value = (part.strip() for part in line.split("=", 1))
             pattern = pattern.lstrip("-").replace("/", ".")
-            for key in BBR_SETTINGS:
+            for key in keys:
                 if fnmatch.fnmatchcase(key, pattern):
                     found[key] = (value, files[name])
     return found
@@ -1502,6 +1519,84 @@ class Installer:
             if value != BBR_SETTINGS[key]:
                 say(f"注意：{path} 排在后面，重启后 {key} 会变成 {value}。")
 
+    def plan_udp_buffer(self) -> dict[str, str]:
+        """Ask before deploying. Returns the limits to set; never lowers an existing one."""
+        try:
+            current = {
+                key: as_int(proc_sys(self.layout, key).read_text().strip())
+                for key in UDP_BUFFER_KEYS
+            }
+        except OSError:
+            say("读取不到内核网络参数，跳过 UDP 缓冲区。")
+            return {}
+        boot = {
+            key: as_int(value)
+            for key, (value, _) in boot_sysctl(self.layout, keys=UDP_BUFFER_KEYS).items()
+        }
+        if all(
+            current[key] >= UDP_BUFFER_SIZE and boot.get(key, 0) >= UDP_BUFFER_SIZE
+            for key in UDP_BUFFER_KEYS
+        ):
+            say("UDP 缓冲区上限已足够，保持不变。")
+            return {}
+        container = detect_container(self.runner)
+        if container:
+            say(f"容器环境（{container}）的内核参数归宿主机管，跳过 UDP 缓冲区。")
+            return {}
+        if not self.prompt.confirm("调大 UDP 缓冲区上限？HY2 走 QUIC，系统默认 208KB 会限制吞吐"):
+            return {}
+        return {
+            key: str(max(UDP_BUFFER_SIZE, current[key], boot.get(key, 0)))
+            for key in UDP_BUFFER_KEYS
+        }
+
+    def apply_udp_buffer(self, transaction: Transaction, stage: Path, settings: dict) -> None:
+        """Best effort, before sing-box restarts so HY2 opens its sockets with the new limits.
+
+        A failed install leaves it in place: higher limits only allow larger buffers.
+        """
+        if self.signals.stop_requested:
+            say("收到中断信号，跳过 UDP 缓冲区。")
+            return
+        target = self.layout.at(UDP_BUFFER_FILE)
+        existed = target.exists()
+        previous: dict[str, str] = {}
+        try:
+            for key, value in settings.items():
+                path = proc_sys(self.layout, key)
+                previous[key] = path.read_text().strip()
+                path.write_text(value + "\n")
+                if path.read_text().strip() != value:
+                    raise InstallError(f"{key} 写入后没有生效")
+            source = stage / "udp-buffer.conf"
+            source.write_text(
+                UDP_BUFFER_HEADER + "".join(f"{key} = {value}\n" for key, value in settings.items())
+            )
+            if not target.parent.is_dir():
+                target.parent.mkdir(parents=True)
+                target.parent.chmod(0o755)
+            atomic_copy(source, target, 0o644, 0, 0)
+        except (InstallError, OSError) as error:
+            for key, value in previous.items():
+                with contextlib.suppress(OSError):
+                    proc_sys(self.layout, key).write_text(value + "\n")
+            if not existed:
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+            say(f"UDP 缓冲区没调成，已恢复原设置：{error}")
+            return
+        undo = f"rm {UDP_BUFFER_FILE} && sysctl -w " + " ".join(
+            f"{key}={value}" for key, value in previous.items()
+        )
+        transaction.extra["udp_buffer"] = {"file": str(target), "previous": previous, "undo": undo}
+        with contextlib.suppress(OSError):
+            transaction.manifest()
+        say("UDP 缓冲区上限已调大，HY2 随 sing-box 重启生效。")
+        say(f"撤销命令：{undo}")
+        for key, (value, path) in boot_sysctl(self.layout, keys=UDP_BUFFER_KEYS).items():
+            if as_int(value) < as_int(settings[key]):
+                say(f"注意：{path} 排在后面，重启后 {key} 会变成 {value}。")
+
     def install(self, options: argparse.Namespace, architecture: str) -> Path:
         service = discover_service(self.runner, self.layout)
         check_unmanaged_processes(service, self.layout.at("/proc"))
@@ -1533,6 +1628,7 @@ class Installer:
             user, certificate, key, reuse, watched = self.credentials(inbound, service, stage, sni)
             whitelist = self.plan_whitelist(port)
             bbr = self.plan_bbr()
+            udp_buffer = self.plan_udp_buffer()
             changes = self.whitelist_changes(whitelist, port, stage)
             if not reuse:
                 target_cert, target_key = (
@@ -1605,6 +1701,8 @@ class Installer:
                     transaction.apply(changes)
                     self.command_check(service.binary, service.config, service)
                     self.signals.checkpoint()
+                    if udp_buffer:
+                        self.apply_udp_buffer(transaction, stage, udp_buffer)
                     touched_service = True
                     self.runner.run(["systemctl", "daemon-reload"])
                     self.runner.run(["systemctl", "restart", SERVICE])
