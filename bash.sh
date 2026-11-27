@@ -5,9 +5,9 @@ script_path="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
-用法：sudo bash bash.sh [--address 公网地址] [--port UDP端口] [--sni 证书名称]
-交互安装 sing-box 上游代理。支持 Debian/Ubuntu、systemd、amd64/arm64。
-会检查依赖、备份旧安装，并询问旧配置清理、凭据复用、HY2 端口 IP 白名单、是否开启系统 TCP BBR 和是否调大 UDP 缓冲区。
+用法：sudo bash bash.sh [--address 公网地址] [--port UDP端口] [--sni 证书名称] [--vless-port TCP端口] [--reality-target 伪装站点]
+交互安装 sing-box 上游代理（HY2），可选再开一个给客户端直连的 VLESS+REALITY 入站。支持 Debian/Ubuntu、systemd、amd64/arm64。
+会检查依赖、备份旧安装，并询问是否启用 VLESS+REALITY（不启用时可清理旧配置）、凭据复用、HY2 端口 IP 白名单、是否开启系统 TCP BBR 和是否调大 UDP 缓冲区。
 HELP
   exit 0
 fi
@@ -62,6 +62,7 @@ exec python3 /dev/fd/3 "$@" 3<<'AUTO_PROXY_PYTHON'
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import copy
 import fcntl
@@ -84,6 +85,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -287,7 +289,26 @@ def validate_port(value: str | int) -> int:
     return port
 
 
-def is_legacy(inbound: dict) -> bool:
+VLESS_TAG = "in-vless-direct"
+VLESS_USER = "Direct"
+VLESS_FLOW = "xtls-rprx-vision"
+REALITY_TARGET = "www.cloudflare.com"  # the site REALITY borrows its TLS handshake from
+# DER prefixes that wrap a raw 32-byte X25519 private or public key.
+X25519_PRIVATE_DER = bytes.fromhex("302e020100300506032b656e04220420")
+X25519_PUBLIC_DER = bytes.fromhex("302a300506032b656e032100")
+
+
+def validate_site(value: str) -> str:
+    """Clients send the REALITY site as their SNI, so it has to be a domain."""
+    name = validate_name(value)
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return name
+    raise InstallError("伪装站点要填域名，客户端会把它用作 SNI。")
+
+
+def is_reality(inbound: dict) -> bool:
     return inbound.get("type") == "vless" and bool(
         inbound.get("tls", {}).get("reality", {}).get("enabled")
     )
@@ -321,17 +342,25 @@ def prune_rule(rule: dict, removed_tags: set[str]) -> dict | None:
     return result
 
 
-def remove_legacy(config: dict) -> dict:
+def remove_reality(config: dict) -> dict:
     result = copy.deepcopy(config)
     removed = {
-        item["tag"] for item in result.get("inbounds", []) if is_legacy(item) and item.get("tag")
+        item["tag"] for item in result.get("inbounds", []) if is_reality(item) and item.get("tag")
     }
-    result["inbounds"] = [item for item in result.get("inbounds", []) if not is_legacy(item)]
+    result["inbounds"] = [item for item in result.get("inbounds", []) if not is_reality(item)]
     for section in ("route", "dns"):
         if "rules" in result.get(section, {}):
             rules = [prune_rule(rule, removed) for rule in result[section]["rules"]]
             result[section]["rules"] = [rule for rule in rules if rule is not None]
     return result
+
+
+def unique_tag(config: dict, base: str) -> str:
+    tags = {item.get("tag") for item in config.get("inbounds", [])}
+    tag = base
+    while tag in tags:
+        tag += "-new"
+    return tag
 
 
 def choose_inbound(config: dict, prompt) -> tuple[dict, int | None]:
@@ -350,13 +379,9 @@ def choose_inbound(config: dict, prompt) -> tuple[dict, int | None]:
         )
         index, inbound = candidates[choice]
         return copy.deepcopy(inbound), index
-    tags = {item.get("tag") for item in config.get("inbounds", [])}
-    tag = "in-hy2-relay"
-    while tag in tags:
-        tag += "-new"
     return {
         "type": "hysteria2",
-        "tag": tag,
+        "tag": unique_tag(config, "in-hy2-relay"),
         "listen": "0.0.0.0",
         "listen_port": 443,
         "users": [{"name": "HK-Relay"}],
@@ -365,38 +390,62 @@ def choose_inbound(config: dict, prompt) -> tuple[dict, int | None]:
     }, None
 
 
-def private_guard(config: dict, inbound: dict) -> bool:
-    """Keep relay clients off this host's loopback, LAN and cloud metadata addresses.
+def choose_reality(config: dict, prompt) -> tuple[dict, int | None]:
+    candidates = [
+        (index, item) for index, item in enumerate(config.get("inbounds", [])) if is_reality(item)
+    ]
+    if candidates:
+        choice = prompt.choose(
+            "发现多个 VLESS+REALITY 入站，请选择要管理的入站：",
+            [
+                f"{item.get('tag', '(无 tag)')} / TCP {item.get('listen_port', '?')}"
+                for _, item in candidates
+            ],
+        )
+        index, inbound = candidates[choice]
+        return copy.deepcopy(inbound), index
+    return {
+        "type": "vless",
+        "tag": unique_tag(config, VLESS_TAG),
+        "listen": "0.0.0.0",
+        "listen_port": 443,
+        "users": [{"name": VLESS_USER, "flow": VLESS_FLOW}],
+        "tls": {"enabled": True, "reality": {"enabled": True}},
+    }, None
+
+
+def private_guard(config: dict, inbounds: list[dict]) -> bool:
+    """Keep proxy clients off this host's loopback, LAN and cloud metadata addresses.
 
     Domains are resolved first so names that point at private addresses are caught too.
-    Both rules go first so earlier route rules cannot send such traffic out. Returns
-    whether the route changed.
+    Both rules go first so earlier route rules cannot send such traffic out. One pair
+    covers every managed inbound. Returns whether the route changed.
     """
-    if not inbound.get("tag"):
-        tags = {item.get("tag") for item in config.get("inbounds", [])}
-        tag = "in-hy2-relay"
-        while tag in tags:
-            tag += "-new"
-        inbound["tag"] = tag
-    tag = inbound["tag"]
+    for inbound in inbounds:
+        if not inbound.get("tag"):
+            base = "in-hy2-relay" if inbound.get("type") == "hysteria2" else VLESS_TAG
+            inbound["tag"] = unique_tag(config, base)
+    tags = [inbound["tag"] for inbound in inbounds]
     route = config.setdefault("route", {})
     rules = route.setdefault("rules", [])
     if not isinstance(rules, list):
         raise InstallError("旧配置的 route.rules 必须是数组。")
-    resolve = {"inbound": [tag], "action": "resolve"}
+    resolve = {"inbound": tags, "action": "resolve"}
     if {"ip_version": 6, "action": "reject"} in rules:
         resolve["strategy"] = "ipv4_only"  # match a route that already rejects IPv6
-    reject = {"inbound": [tag], "ip_is_private": True, "action": "reject"}
+    reject = {"inbound": tags, "ip_is_private": True, "action": "reject"}
     if rules[:2] == [resolve, reject]:
         return False
 
-    def managed(rule) -> bool:  # also drops an older resolve rule whose strategy changed
-        return rule == reject or (
-            isinstance(rule, dict)
-            and rule.get("inbound") == [tag]
-            and rule.get("action") == "resolve"
-            and set(rule) <= {"inbound", "action", "strategy"}
-        )
+    def managed(rule) -> bool:
+        # Also drops older pairs covering only some of these inbounds, and a resolve rule
+        # whose strategy changed.
+        names = rule.get("inbound") if isinstance(rule, dict) else None
+        if not isinstance(names, list) or not names or any(name not in tags for name in names):
+            return False
+        if rule.get("action") == "resolve":
+            return set(rule) <= {"inbound", "action", "strategy"}
+        return rule == {"inbound": names, "ip_is_private": True, "action": "reject"}
 
     rules[:] = [resolve, reject, *(rule for rule in rules if not managed(rule))]
     return True
@@ -429,6 +478,65 @@ def relay_report(address: str, inbound: dict, user: dict, certificate: str) -> s
         "# HY2 上游对接信息\n\n"
         + "\n".join(details)
         + f"\n\n## 公有证书\n\n```pem\n{certificate.strip()}\n```\n"
+    )
+
+
+def vless_report(address: str, inbound: dict, user: dict, public_key: str) -> str:
+    """What a client needs to reach this host directly, in the formats the clients use."""
+    tls, port, flow = inbound["tls"], inbound["listen_port"], user.get("flow") or ""
+    short_id = (tls["reality"].get("short_id") or [""])[0]
+    details = [
+        f"- 地址：`{address}`",
+        f"- TCP 端口：`{port}`",
+        f"- UUID：`{user['uuid']}`",
+        *([f"- Flow：`{flow}`"] if flow else []),
+        f"- SNI：`{tls['server_name']}`",
+        f"- 公钥：`{public_key}`",
+        f"- Short ID：`{short_id}`",
+    ]
+    outbound = {
+        "type": "vless",
+        "tag": "out-proxy",
+        "server": address,
+        "server_port": port,
+        "uuid": user["uuid"],
+        **({"flow": flow} if flow else {}),
+        "packet_encoding": "xudp",
+        "tls": {
+            "enabled": True,
+            "server_name": tls["server_name"],
+            "utls": {"enabled": True, "fingerprint": "chrome"},
+            "reality": {"enabled": True, "public_key": public_key, "short_id": short_id},
+        },
+    }
+    quote = json.dumps  # a JSON string is also a valid double-quoted YAML scalar
+    clash = [
+        f"- name: {quote(user.get('name') or VLESS_USER)}",
+        "  type: vless",
+        f"  server: {quote(address)}",
+        f"  port: {port}",
+        f"  uuid: {quote(user['uuid'])}",
+        "  udp: true",
+        "  tls: true",
+        *([f"  flow: {quote(flow)}"] if flow else []),
+        "  network: tcp",
+        "  packet-encoding: xudp",
+        f"  servername: {quote(tls['server_name'])}",
+        "  reality-opts:",
+        f"    public-key: {quote(public_key)}",
+        f"    short-id: {quote(short_id)}",
+        "  client-fingerprint: chrome",
+        "  smux:",
+        "    enabled: false",
+    ]
+    return (
+        "# VLESS+REALITY 直连信息\n\n"
+        + "\n".join(details)
+        + "\n\n## sing-box 客户端出站\n\n```json\n"
+        + json.dumps(outbound, ensure_ascii=False, indent=4)
+        + "\n```\n\n## Clash Verge 节点\n\n```yaml\n"
+        + "\n".join(clash)
+        + "\n```\n"
     )
 
 
@@ -704,16 +812,25 @@ def check_unmanaged_processes(service: Service, proc: Path) -> None:
 
 
 def check_port(
-    runner: Runner, port: int, service: Service, proc: Path, *, required: bool = False
+    runner: Runner,
+    port: int,
+    service: Service,
+    proc: Path,
+    *,
+    required: bool = False,
+    protocol: str = "udp",
 ) -> bool:
-    result = runner.run(["ss", "-H", "-lunp", f"sport = :{port}"])
+    flag = "-lunp" if protocol == "udp" else "-ltnp"
+    result = runner.run(["ss", "-H", flag, f"sport = :{port}"])
     lines = result.stdout.strip().splitlines()
     if not lines:
         return not required
     for line in lines:
         pids = [int(pid) for pid in re.findall(r"pid=(\d+)", line)]
         if not pids or any(not process_belongs(pid, service, proc) for pid in pids):
-            raise InstallError(f"UDP {port} 被当前 sing-box 服务以外的进程占用，原配置未覆盖。")
+            raise InstallError(
+                f"{protocol.upper()} {port} 被当前 sing-box 服务以外的进程占用，原配置未覆盖。"
+            )
     return True
 
 
@@ -1040,6 +1157,46 @@ def generate_credentials(runner: Runner, stage: Path, sni: str) -> tuple[Path, P
     return certificate, key
 
 
+def reality_public_key(runner: Runner, private_key, stage: Path) -> str:
+    """The public key clients need, derived from the private key sing-box keeps."""
+    if not isinstance(private_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", private_key):
+        raise InstallError("REALITY 私钥格式无法识别。")
+    source, target = stage / "reality-private.der", stage / "reality-public.der"
+    source.write_bytes(X25519_PRIVATE_DER + base64.urlsafe_b64decode(private_key + "="))
+    try:
+        runner.run(
+            ["openssl", "pkey", "-inform", "DER", "-in", source]
+            + ["-pubout", "-outform", "DER", "-out", target]
+        )
+        public = target.read_bytes()
+    finally:
+        source.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
+    if len(public) != len(X25519_PUBLIC_DER) + 32 or not public.startswith(X25519_PUBLIC_DER):
+        raise InstallError("无法从 REALITY 私钥推出公钥。")
+    return base64.urlsafe_b64encode(public[len(X25519_PUBLIC_DER) :]).rstrip(b"=").decode()
+
+
+def check_reality_target(runner: Runner, server: str, port: int, name: str) -> None:
+    """REALITY hands probes to this site, which must offer TLS 1.3 over X25519 and h2."""
+    host = f"[{server}]" if ":" in server else server
+    result = runner.run(
+        ["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", name]
+        + ["-tls1_3", "-groups", "X25519", "-alpn", "h2", "-verify_return_error"]
+        + ["-verify_hostname", name, "-CAfile", "/etc/ssl/certs/ca-certificates.crt"],
+        check=False,
+        timeout=20,
+    )
+    if result.returncode or not re.search(r"^New, TLSv1\.3,", result.stdout, re.MULTILINE):
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        raise InstallError(
+            f"{name} 无法用 TLS 1.3（X25519）完成握手，或证书无效："
+            + (lines[-1][-300:] if lines else "没有输出")
+        )
+    if not re.search(r"^ALPN protocol: h2$", result.stdout, re.MULTILINE):
+        raise InstallError(f"{name} 不支持 h2。")
+
+
 def credential_path(value: str | None, base: Path) -> Path | None:
     if not value or not isinstance(value, str):
         return None
@@ -1207,8 +1364,10 @@ class Installer:
             except (InstallError, ValueError):
                 say("无法自动探测公网 IPv4，请手动输入中转机使用的地址。")
         while True:
+            # Only a bad answer asks again; Ctrl-C or a closed terminal must still stop.
+            answer = self.prompt.ask("确认上游公网 IP 或域名", default or "")
             try:
-                return validate_name(self.prompt.ask("确认上游公网 IP 或域名", default or ""))
+                return validate_name(answer)
             except InstallError as error:
                 say(error)
 
@@ -1262,6 +1421,123 @@ class Installer:
         tls.update(enabled=True, server_name=sni)
         return user, certificate, key, False, watched
 
+    def plan_vless(
+        self, config: dict, options: argparse.Namespace, legacy_files: list[Path]
+    ) -> tuple[dict | None, int | None, bool]:
+        """Ask first whether clients may also reach this host directly over VLESS+REALITY.
+
+        Returns the inbound to manage and its index, or whether to clean up old setups.
+        """
+        found = any(is_reality(item) for item in config.get("inbounds", []))
+        preset = options.vless_port is not None or bool(options.reality_target)
+        if self.prompt.confirm(
+            "启用 VLESS+REALITY 直连入站？客户端可以不经中转、走 TCP 直接连本机", found or preset
+        ):
+            inbound, index = choose_reality(config, self.prompt)
+            return inbound, index, False
+        cleanup = (found or any(path.exists() for path in legacy_files)) and self.prompt.confirm(
+            "检测到旧 VLESS/REALITY 或 keypair.txt、uuid.txt，清理这些内容？", False
+        )
+        return None, None, cleanup
+
+    def vless_port(self, inbound: dict, default: int | None, service: Service) -> int:
+        if default is None:
+            default = inbound.get("listen_port", 443)
+        while True:
+            answer = self.prompt.ask("确认 VLESS+REALITY TCP 端口", str(default))
+            try:
+                port = validate_port(answer)
+                check_port(self.runner, port, service, self.layout.at("/proc"), protocol="tcp")
+                return port
+            except InstallError as error:
+                self.signals.checkpoint()  # an interrupted ss stops, a taken port asks again
+                say(error)
+
+    def reality_target(self, inbound: dict, default: str | None) -> None:
+        """Pick the site REALITY borrows its handshake from, checked from this host."""
+        tls = inbound["tls"]
+        reality = tls["reality"]
+        handshake = reality.get("handshake")
+        handshake = handshake if isinstance(handshake, dict) else {}
+        current = tls.get("server_name")
+        while True:
+            answer = self.prompt.ask(
+                "REALITY 伪装站点（需支持 TLS 1.3 和 h2）", default or current or REALITY_TARGET
+            )
+            try:
+                name = validate_site(answer)
+            except InstallError as error:
+                say(error)
+                continue
+            server, port = name, 443
+            if name == current and handshake.get("server"):
+                # Keep a custom handshake, such as a local web server answering for this name.
+                server = str(handshake["server"])
+                port = validate_port(handshake.get("server_port", 443))
+            say(f"从本机检查伪装站点 {name}…")
+            try:
+                check_reality_target(self.runner, server, port, name)
+                break
+            except InstallError as error:
+                self.signals.checkpoint()
+                say(error)
+                if not self.prompt.confirm("换一个伪装站点？选 n 取消安装", True):
+                    raise InstallError("已取消安装，原配置未修改。") from error
+        handshake.update(server=server, server_port=port)
+        tls.update(enabled=True, server_name=name)
+        reality.update(enabled=True, handshake=handshake)
+
+    def reality_credentials(self, inbound: dict, stage: Path) -> tuple[dict, str]:
+        """Keep the UUID and keys direct clients already use, or make new ones."""
+        users = inbound.get("users", [])
+        if not isinstance(users, list) or any(not isinstance(user, dict) for user in users):
+            raise InstallError("旧 VLESS users 格式无法识别，原配置未修改。")
+        if not users:
+            users = [{"name": VLESS_USER, "flow": VLESS_FLOW}]
+            inbound["users"] = users
+        choice = self.prompt.choose(
+            "请选择要写进对接信息的 VLESS 用户：",
+            [str(user.get("name") or f"用户 {index + 1}") for index, user in enumerate(users)],
+        )
+        user = users[choice]
+        reality = inbound["tls"]["reality"]
+        short_ids = reality.get("short_id")
+        old = bool(user.get("uuid") or reality.get("private_key") or short_ids)
+        public_key = ""
+        if old:
+            try:
+                if not isinstance(user.get("uuid"), str) or not re.fullmatch(
+                    r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", user["uuid"]
+                ):
+                    raise InstallError("UUID 格式无法识别。")
+                if (
+                    not isinstance(short_ids, list)
+                    or not short_ids
+                    or any(
+                        not isinstance(item, str)
+                        or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}", item)
+                        for item in short_ids
+                    )
+                ):
+                    raise InstallError("short_id 格式无法识别。")
+                public_key = reality_public_key(self.runner, reality.get("private_key"), stage)
+            except InstallError as error:
+                self.signals.checkpoint()
+                say(f"旧 VLESS 凭据无法复用：{error}")
+        if public_key and self.prompt.confirm("复用已有 VLESS UUID 和 REALITY 密钥？"):
+            return user, public_key
+        if old:
+            if len(users) > 1:
+                say("更换 REALITY 密钥会影响该入站的所有用户；其他用户的 UUID 会保留。")
+            if not self.prompt.confirm("生成新的 UUID 和 REALITY 密钥？直连客户端需要同步更新。"):
+                raise InstallError("已取消凭据更新。")
+        user.update(uuid=str(uuid.uuid4()), flow=VLESS_FLOW)
+        reality.update(
+            private_key=base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode(),
+            short_id=[secrets.token_hex(8)],
+        )
+        return user, reality_public_key(self.runner, reality["private_key"], stage)
+
     def runtime_service(self, service: Service) -> Service:
         result = self.runner.run(
             [
@@ -1279,23 +1555,28 @@ class Installer:
             control_group=values.get("ControlGroup", ""),
         )
 
-    def wait_ready(self, service: Service, port: int) -> None:
+    def wait_ready(self, service: Service, port: int, tcp_port: int | None = None) -> None:
+        proc = self.layout.at("/proc")
         stable = 0
         for _ in range(20):
             current = self.runtime_service(service)
-            listening = current.active and check_port(
-                self.runner,
-                port,
-                current,
-                self.layout.at("/proc"),
-                required=True,
+            listening = (
+                current.active
+                and check_port(self.runner, port, current, proc, required=True)
+                and (
+                    tcp_port is None
+                    or check_port(
+                        self.runner, tcp_port, current, proc, required=True, protocol="tcp"
+                    )
+                )
             )
             stable = stable + 1 if listening else 0
             if stable == 3:
-                say("本机检查通过：配置有效，服务运行中，HY2 UDP 端口由该服务监听。")
+                ports = "HY2 UDP 端口" + ("和 VLESS TCP 端口" if tcp_port is not None else "")
+                say(f"本机检查通过：配置有效，服务运行中，{ports}由该服务监听。")
                 return
             time.sleep(0.5)
-        raise InstallError("服务未能持续运行并监听目标 UDP 端口。")
+        raise InstallError("服务未能持续运行并监听目标端口。")
 
     def rollback(
         self,
@@ -1445,7 +1726,7 @@ class Installer:
             return [f"恢复 HY2 白名单失败：{error}"]
         return []
 
-    def plan_bbr(self) -> bool:
+    def plan_bbr(self, vless: bool = False) -> bool:
         """Ask before deploying, so nothing after the deployment waits for the terminal."""
         try:
             current = {key: proc_sys(self.layout, key).read_text().strip() for key in BBR_SETTINGS}
@@ -1473,9 +1754,8 @@ class Installer:
         ]
         if conflicts:
             say("现有配置里设了别的值，开启后会被覆盖：\n" + "\n".join(conflicts))
-        return self.prompt.confirm(
-            "开启系统 TCP BBR？只影响本机 TCP，HY2 走 UDP 不受影响", not conflicts
-        )
+        note = "VLESS 走 TCP 会受益" if vless else "只影响本机 TCP"
+        return self.prompt.confirm(f"开启系统 TCP BBR？{note}，HY2 走 UDP 不受影响", not conflicts)
 
     def apply_bbr(self, transaction: Transaction, stage: Path) -> None:
         """Best effort: a BBR problem never rolls back the committed sing-box install."""
@@ -1604,15 +1884,14 @@ class Installer:
             raise InstallError("正在运行的服务配置文件缺失，无法安全保留现有配置。")
         config = load_config(service.config)
         legacy_files = [service.config.parent / name for name in ("keypair.txt", "uuid.txt")]
-        cleanup = False
-        if any(is_legacy(item) for item in config.get("inbounds", [])) or any(
-            path.exists() for path in legacy_files
-        ):
-            cleanup = self.prompt.confirm(
-                "检测到旧 VLESS/REALITY 或 keypair.txt、uuid.txt，清理这些内容？", False
-            )
-            if cleanup:
-                config = remove_legacy(config)
+        vless, vless_index, cleanup = self.plan_vless(config, options, legacy_files)
+        if cleanup:
+            config = remove_reality(config)
+        vless_port = None
+        if vless is not None:
+            vless_port = self.vless_port(vless, options.vless_port, service)
+            vless["listen_port"] = vless_port
+            self.reality_target(vless, options.reality_target)
         inbound, inbound_index = choose_inbound(config, self.prompt)
         default_port = options.port if options.port is not None else inbound.get("listen_port", 443)
         port = validate_port(self.prompt.ask("确认 HY2 UDP 端口", str(default_port)))
@@ -1626,8 +1905,11 @@ class Installer:
             stage = Path(directory)
             binary = prepare_binary(self.runner, service, architecture, stage)
             user, certificate, key, reuse, watched = self.credentials(inbound, service, stage, sni)
+            vless_user, public_key = (
+                self.reality_credentials(vless, stage) if vless is not None else ({}, "")
+            )
             whitelist = self.plan_whitelist(port)
-            bbr = self.plan_bbr()
+            bbr = self.plan_bbr(vless is not None)
             udp_buffer = self.plan_udp_buffer()
             changes = self.whitelist_changes(whitelist, port, stage)
             if not reuse:
@@ -1653,16 +1935,24 @@ class Installer:
                         Change(target_key, key, uid=service.uid, gid=service.gid),
                     ]
                 )
+            inbounds = config.setdefault("inbounds", [])
             if inbound_index is None:
-                config.setdefault("inbounds", []).append(inbound)
+                inbounds.append(inbound)
+                inbound_index = len(inbounds) - 1
             else:
-                config["inbounds"][inbound_index] = inbound
-            if private_guard(config, inbound):
-                say("已为 HY2 入站加上路由规则：拒绝访问本机、内网和云元数据地址。")
+                inbounds[inbound_index] = inbound
+            guarded = [inbound]
+            if vless is not None:
+                if vless_index is None:
+                    inbounds.append(vless)
+                else:
+                    inbounds[vless_index] = vless
+                guarded.append(vless)
+            if private_guard(config, guarded):
+                names = "HY2 和 VLESS" if vless is not None else "HY2"
+                say(f"已为 {names} 入站加上路由规则：拒绝访问本机、内网和云元数据地址。")
             staged_config = copy.deepcopy(config)
-            staged_inbound = staged_config["inbounds"][
-                inbound_index if inbound_index is not None else -1
-            ]
+            staged_inbound = staged_config["inbounds"][inbound_index]
             staged_inbound["tls"].update(certificate_path=str(certificate), key_path=str(key))
             validation_file = stage / "validate.json"
             validation_file.write_bytes(json_bytes(staged_config))
@@ -1678,7 +1968,10 @@ class Installer:
                 unit.write_text(managed_unit(service.binary, service.config))
                 changes.append(Change(self.layout.unit, unit, 0o644))
             report = stage / "relay-info.md"
-            report.write_text(relay_report(address, inbound, user, public_certificate(certificate)))
+            content = relay_report(address, inbound, user, public_certificate(certificate))
+            if vless is not None:
+                content += "\n" + vless_report(address, vless, vless_user, public_key)
+            report.write_text(content)
             changes.append(Change(self.layout.report, report))
             if cleanup:
                 serialized = json.dumps(config)
@@ -1706,7 +1999,7 @@ class Installer:
                     touched_service = True
                     self.runner.run(["systemctl", "daemon-reload"])
                     self.runner.run(["systemctl", "restart", SERVICE])
-                    self.wait_ready(service, port)
+                    self.wait_ready(service, port, vless_port)
                     self.sync_whitelist(whitelist, port)
                     if service.enabled != "enabled":
                         enabling_attempted = True
@@ -1735,6 +2028,11 @@ class Installer:
                     say(f"HY2 白名单已生效：UDP {port} 只放行 {allowed}。")
                 elif whitelist.existed:
                     say(f"已删除 HY2 白名单，UDP {port} 对所有 IP 开放。")
+                if vless is not None:
+                    say(
+                        f"VLESS+REALITY 直连已开启：TCP {vless_port} 对所有 IP 开放；"
+                        f"有云防火墙或安全组的机器，记得在控制台放行 TCP {vless_port}。"
+                    )
                 if bbr:
                     self.apply_bbr(transaction, stage)
                 say(
@@ -1770,11 +2068,18 @@ def preflight(layout: Layout, runner: Runner) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="bash.sh", description=f"交互部署 sing-box {SING_BOX_VERSION} HY2 上游代理"
+        prog="bash.sh",
+        description=f"交互部署 sing-box {SING_BOX_VERSION} HY2 上游代理，可选 VLESS+REALITY 直连",
     )
     parser.add_argument("--address", help="中转机连接的公网 IP 或域名，仍需交互确认")
     parser.add_argument("--port", type=int, help="HY2 UDP 端口；默认保留旧端口，新装使用 443")
     parser.add_argument("--sni", help="证书名称；默认保留旧名称，新装使用 hy2.internal")
+    parser.add_argument(
+        "--vless-port", type=int, help="VLESS+REALITY TCP 端口；默认保留旧端口，新装使用 443"
+    )
+    parser.add_argument(
+        "--reality-target", help=f"REALITY 伪装站点；默认保留旧站点，新装使用 {REALITY_TARGET}"
+    )
     options = parser.parse_args(argv)
     signals = SignalGuard()
     try:
@@ -1784,6 +2089,10 @@ def main(argv: list[str] | None = None) -> int:
             validate_port(options.port)
         if options.sni:
             validate_name(options.sni)
+        if options.vless_port is not None:
+            validate_port(options.vless_port)
+        if options.reality_target:
+            validate_site(options.reality_target)
         if not sys.stdin.isatty():
             raise InstallError("需要交互确认，请在终端中运行 bash.sh。")
         layout, runner = Layout(), Runner()
