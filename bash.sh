@@ -3,58 +3,76 @@ set -euo pipefail
 
 script_path="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  cat <<'HELP'
-用法：sudo bash bash.sh [--address 公网地址] [--port UDP端口] [--sni 证书名称] [--vless-port TCP端口] [--reality-target 伪装站点]
-交互安装 sing-box 上游代理（HY2），可选再开一个给客户端直连的 VLESS+REALITY 入站。支持 Debian/Ubuntu、systemd、amd64/arm64。
-会检查依赖、备份旧安装，并询问是否启用 VLESS+REALITY（不启用时可清理旧配置）、凭据复用、HY2 端口 IP 白名单、是否开启系统 TCP BBR 和是否调大 UDP 缓冲区。
-HELP
-  exit 0
-fi
+python_ready() {
+  command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null
+}
 
-if [[ "$(id -u)" != 0 ]]; then
-  if ! command -v sudo >/dev/null; then
-    printf '%s\n' '需要 root 权限，请切换 root 后运行。' >&2
+# Help needs neither root nor dependencies.
+wants_help=0
+if [[ "${1:-}" == help ]]; then
+  wants_help=1
+fi
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) wants_help=1 ;;
+  esac
+done
+
+if ((wants_help)); then
+  if ! python_ready; then
+    cat <<'HELP'
+用法：sudo bash bash.sh
+运行后是菜单：安装和配置 HY2、VLESS+REALITY，配置 HY2 白名单，系统调优，
+查看节点信息，导出和导入节点全部信息（含密钥），手动编辑完整配置。
+支持 Debian/Ubuntu、systemd、amd64/arm64，需要 Python 3.9 或更新版本。
+HELP
+    exit 0
+  fi
+else
+  if [[ "$(id -u)" != 0 ]]; then
+    if ! command -v sudo >/dev/null; then
+      printf '%s\n' '需要 root 权限，请切换 root 后运行。' >&2
+      exit 1
+    fi
+    exec sudo -- bash "$script_path" "$@"
+  fi
+
+  if [[ ! -f /etc/os-release ]]; then
+    printf '%s\n' '无法识别发行版，仅支持 Debian/Ubuntu。' >&2
     exit 1
   fi
-  exec sudo -- bash "$script_path" "$@"
-fi
-
-if [[ ! -f /etc/os-release ]]; then
-  printf '%s\n' '无法识别发行版，仅支持 Debian/Ubuntu。' >&2
-  exit 1
-fi
-. /etc/os-release
-case "${ID:-}" in
-  debian|ubuntu) ;;
-  *) printf '%s\n' '仅支持 Debian/Ubuntu。' >&2; exit 1 ;;
-esac
-case "$(uname -m)" in
-  x86_64|aarch64|arm64) ;;
-  *) printf '%s\n' '仅支持 amd64/arm64。' >&2; exit 1 ;;
-esac
-if [[ ! -d /run/systemd/system ]] || ! systemctl show --property=Version --value >/dev/null 2>&1; then
-  printf '%s\n' '需要正在运行的 systemd。' >&2
-  exit 1
-fi
-
-packages=()
-for item in python3:python3 curl:curl openssl:openssl ss:iproute2; do
-  if ! command -v "${item%%:*}" >/dev/null; then
-    packages+=("${item#*:}")
+  . /etc/os-release
+  case "${ID:-}" in
+    debian|ubuntu) ;;
+    *) printf '%s\n' '仅支持 Debian/Ubuntu。' >&2; exit 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|aarch64|arm64) ;;
+    *) printf '%s\n' '仅支持 amd64/arm64。' >&2; exit 1 ;;
+  esac
+  if [[ ! -d /run/systemd/system ]] || ! systemctl show --property=Version --value >/dev/null 2>&1; then
+    printf '%s\n' '需要正在运行的 systemd。' >&2
+    exit 1
   fi
-done
-if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-  packages+=(ca-certificates)
-fi
-if ((${#packages[@]})); then
-  printf '安装缺失依赖：%s\n' "${packages[*]}"
-  apt-get update
-  apt-get install -y --no-install-recommends "${packages[@]}"
-fi
-if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
-  printf '%s\n' '需要 Python 3.9 或更新版本（建议 Debian 11+ / Ubuntu 22.04+）。' >&2
-  exit 1
+
+  packages=()
+  for item in python3:python3 curl:curl openssl:openssl ss:iproute2; do
+    if ! command -v "${item%%:*}" >/dev/null; then
+      packages+=("${item#*:}")
+    fi
+  done
+  if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    packages+=(ca-certificates)
+  fi
+  if ((${#packages[@]})); then
+    printf '安装缺失依赖：%s\n' "${packages[*]}"
+    apt-get update
+    apt-get install -y --no-install-recommends "${packages[@]}"
+  fi
+  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+    printf '%s\n' '需要 Python 3.9 或更新版本（建议 Debian 11+ / Ubuntu 22.04+）。' >&2
+    exit 1
+  fi
 fi
 
 # Keep stdin connected to the terminal for interactive confirmations.
@@ -94,7 +112,11 @@ SING_BOX_VERSION = "1.14.3"
 
 
 class InstallError(Exception):
-    """An installation cannot safely continue."""
+    """An operation cannot safely continue."""
+
+
+class InputClosed(InstallError):
+    """The terminal is gone, so nothing more can be asked."""
 
 
 def say(*values, file=None) -> None:
@@ -154,7 +176,7 @@ class Prompt:
         try:
             return input(f"{message}{suffix}：").strip() or default
         except EOFError as error:
-            raise InstallError("输入已结束，安装取消。") from error
+            raise InputClosed("输入已结束，已取消。") from error
 
     def confirm(self, message: str, default: bool = True) -> bool:
         while True:
@@ -179,7 +201,7 @@ class Prompt:
 
 
 class SignalGuard:
-    """Ctrl-C, SIGTERM and SSH hangups stop the installer, except while it deploys.
+    """Ctrl-C, SIGTERM and SSH hangups stop the script, except while it deploys.
 
     While deploying, a signal only takes effect at the next checkpoint, so files and the
     service are never left half-changed and a rollback always runs to the end. A hangup
@@ -205,7 +227,7 @@ class SignalGuard:
     def handle(self, signum, frame) -> None:
         self.received.append(signum)
         if not self.deferring:
-            raise InstallError(f"收到信号 {signum}，安装终止。")
+            raise InstallError(f"收到信号 {signum}，已停止。")
 
     @property
     def stop_requested(self) -> bool:
@@ -213,7 +235,7 @@ class SignalGuard:
 
     def checkpoint(self) -> None:
         if self.stop_requested:
-            raise InstallError("收到中断信号，安装终止。")
+            raise InstallError("收到中断信号，已停止。")
 
     @contextlib.contextmanager
     def deferred(self):
@@ -228,6 +250,22 @@ class SignalGuard:
 
 def json_bytes(value: dict) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def check_config(value) -> dict:
+    """The shapes the rest of this script relies on; sing-box check validates the rest."""
+    if not isinstance(value, dict) or not isinstance(value.get("inbounds", []), list):
+        raise InstallError("配置必须是 JSON 对象，inbounds 必须是数组。")
+    if any(not isinstance(item, dict) for item in value.get("inbounds", [])):
+        raise InstallError("配置包含无法识别的入站。")
+    for section in ("route", "dns"):
+        if section in value and not isinstance(value[section], dict):
+            raise InstallError(f"配置的 {section} 必须是 JSON 对象。")
+    for inbound in value.get("inbounds", []):
+        tls = inbound.get("tls", {})
+        if not isinstance(tls, dict) or not isinstance(tls.get("reality", {}), dict):
+            raise InstallError("配置的 TLS/REALITY 格式无法识别。")
+    return value
 
 
 def load_config(path: Path) -> dict:
@@ -245,18 +283,7 @@ def load_config(path: Path) -> dict:
         value = json.loads(path.read_text())
     except (ValueError, OSError) as error:
         raise InstallError(f"无法读取 {path}，需要有效 JSON；原文件未修改。") from error
-    if not isinstance(value, dict) or not isinstance(value.get("inbounds", []), list):
-        raise InstallError("旧配置必须是 JSON 对象，inbounds 必须是数组。")
-    if any(not isinstance(item, dict) for item in value.get("inbounds", [])):
-        raise InstallError("旧配置包含无法识别的入站。")
-    for section in ("route", "dns"):
-        if section in value and not isinstance(value[section], dict):
-            raise InstallError(f"旧配置的 {section} 必须是 JSON 对象。")
-    for inbound in value.get("inbounds", []):
-        tls = inbound.get("tls", {})
-        if not isinstance(tls, dict) or not isinstance(tls.get("reality", {}), dict):
-            raise InstallError("旧配置的 TLS/REALITY 格式无法识别。")
-    return value
+    return check_config(value)
 
 
 def validate_name(value: str) -> str:
@@ -314,6 +341,10 @@ def is_reality(inbound: dict) -> bool:
     )
 
 
+def inbound_label(inbound: dict, index: int) -> str:
+    return inbound.get("tag") or f"inbounds[{index}]"
+
+
 def prune_rule(rule: dict, removed_tags: set[str]) -> dict | None:
     """A removed inbound cannot match; never turn a narrow rule into a catch-all."""
     result = copy.deepcopy(rule)
@@ -322,7 +353,7 @@ def prune_rule(rule: dict, removed_tags: set[str]) -> dict | None:
         if children == result["rules"]:
             return result
         if result.get("invert"):
-            raise InstallError("旧配置的反向逻辑规则引用了待清理入站，请先保留旧配置。")
+            raise InstallError("有反向逻辑规则引用了要删除的入站，请先在“手动编辑完整配置”里处理。")
         if result.get("mode") == "and" and any(child is None for child in children):
             return None
         result["rules"] = [child for child in children if child is not None]
@@ -334,7 +365,7 @@ def prune_rule(rule: dict, removed_tags: set[str]) -> dict | None:
     if not removed_tags.intersection(tags):
         return result
     if result.get("invert"):
-        raise InstallError("旧配置的反向规则引用了待清理入站，请先保留旧配置。")
+        raise InstallError("有反向规则引用了要删除的入站，请先在“手动编辑完整配置”里处理。")
     remaining = [tag for tag in tags if tag not in removed_tags]
     if not remaining:
         return None
@@ -342,12 +373,14 @@ def prune_rule(rule: dict, removed_tags: set[str]) -> dict | None:
     return result
 
 
-def remove_reality(config: dict) -> dict:
+def remove_inbounds(config: dict, indices: set[int]) -> dict:
+    """Drop these inbounds, and their tags from route and DNS rules."""
     result = copy.deepcopy(config)
+    inbounds = result.get("inbounds", [])
     removed = {
-        item["tag"] for item in result.get("inbounds", []) if is_reality(item) and item.get("tag")
+        item["tag"] for index, item in enumerate(inbounds) if index in indices and item.get("tag")
     }
-    result["inbounds"] = [item for item in result.get("inbounds", []) if not is_reality(item)]
+    result["inbounds"] = [item for index, item in enumerate(inbounds) if index not in indices]
     for section in ("route", "dns"):
         if "rules" in result.get(section, {}):
             rules = [prune_rule(rule, removed) for rule in result[section]["rules"]]
@@ -418,7 +451,9 @@ def private_guard(config: dict, inbounds: list[dict]) -> bool:
     """Keep proxy clients off this host's loopback, LAN and cloud metadata addresses.
 
     Domains are resolved first so names that point at private addresses are caught too.
-    Both rules go first so earlier route rules cannot send such traffic out. One pair
+    A new pair goes first so earlier route rules cannot send such traffic out. An existing
+    pair is rewritten where it stands: rules placed ahead of it by hand, such as one that
+    hands a user to an upstream that resolves the domain itself, stay ahead. One pair
     covers every managed inbound. Returns whether the route changed.
     """
     for inbound in inbounds:
@@ -434,11 +469,9 @@ def private_guard(config: dict, inbounds: list[dict]) -> bool:
     if {"ip_version": 6, "action": "reject"} in rules:
         resolve["strategy"] = "ipv4_only"  # match a route that already rejects IPv6
     reject = {"inbound": tags, "ip_is_private": True, "action": "reject"}
-    if rules[:2] == [resolve, reject]:
-        return False
 
     def managed(rule) -> bool:
-        # Also drops older pairs covering only some of these inbounds, and a resolve rule
+        # Also matches older pairs covering only some of these inbounds, and a resolve rule
         # whose strategy changed.
         names = rule.get("inbound") if isinstance(rule, dict) else None
         if not isinstance(names, list) or not names or any(name not in tags for name in names):
@@ -447,97 +480,176 @@ def private_guard(config: dict, inbounds: list[dict]) -> bool:
             return set(rule) <= {"inbound", "action", "strategy"}
         return rule == {"inbound": names, "ip_is_private": True, "action": "reject"}
 
-    rules[:] = [resolve, reject, *(rule for rule in rules if not managed(rule))]
+    # The new pair takes the place of the first old rule, or goes first if there is none.
+    position = next((index for index, rule in enumerate(rules) if managed(rule)), 0)
+    updated = [rule for rule in rules if not managed(rule)]
+    updated[position:position] = [resolve, reject]
+    if updated == rules:
+        return False
+    rules[:] = updated
     return True
 
 
-def public_certificate(path: Path) -> str:
+def guarded(config: dict, tag) -> bool:
+    """Whether some route rule rejects private addresses for this inbound."""
+    route = config.get("route") if isinstance(config.get("route"), dict) else {}
+    rules = route.get("rules") if isinstance(route.get("rules"), list) else []
+    for rule in rules:
+        if not isinstance(rule, dict) or not set(rule) <= {"inbound", "ip_is_private", "action"}:
+            continue
+        names = rule.get("inbound")
+        names = [names] if isinstance(names, str) else names
+        if (
+            rule.get("action") == "reject"
+            and rule.get("ip_is_private") is True
+            and (names is None or (isinstance(names, list) and tag in names))
+        ):
+            return True
+    return False
+
+
+def certificate_blocks(text: str) -> str:
     # Some existing PEM files combine certificates and private keys.
     blocks = re.findall(
-        r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----",
-        path.read_text(),
+        r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----", text
     )
-    if not blocks:
-        raise InstallError("证书文件中没有可导出的 PEM 公有证书。")
-    return "\n".join(blocks) + "\n"
+    return "\n".join(blocks) + "\n" if blocks else ""
 
 
-def relay_report(address: str, inbound: dict, user: dict, certificate: str) -> str:
-    details = [
-        f"- 地址：`{address}`",
-        f"- UDP 端口：`{inbound['listen_port']}`",
-        f"- 密码：`{user['password']}`",
-        f"- SNI：`{inbound['tls']['server_name']}`",
-    ]
-    for name, value in (inbound.get("obfs") or {}).items():
+def report_certificate(inbound: dict, base_dir: Path, sources: dict) -> str:
+    """The public certificate the relay pins, from an inline PEM or the certificate file."""
+    tls = inbound.get("tls") if isinstance(inbound.get("tls"), dict) else {}
+    inline = tls.get("certificate")
+    if isinstance(inline, list):
+        inline = "\n".join(line for line in inline if isinstance(line, str))
+    if isinstance(inline, str) and inline:
+        return certificate_blocks(inline)
+    path = credential_path(tls.get("certificate_path"), base_dir)
+    if path is None:
+        return ""
+    try:
+        return certificate_blocks(Path(sources.get(path, path)).read_text())
+    except (OSError, ValueError):
+        return ""
+
+
+def hy2_report(address: str, inbound: dict, certificate: str, title: str) -> str:
+    tls = inbound.get("tls") if isinstance(inbound.get("tls"), dict) else {}
+    details = [f"- 地址：`{address}`", f"- UDP 端口：`{inbound.get('listen_port', '')}`"]
+    for user in inbound.get("users") or []:
+        if isinstance(user, dict):
+            name = f"（{user['name']}）" if user.get("name") else ""
+            details.append(f"- 密码{name}：`{user.get('password', '')}`")
+    details.append(f"- SNI：`{tls.get('server_name', '')}`")
+    obfs = inbound.get("obfs")
+    for name, value in obfs.items() if isinstance(obfs, dict) else ():
         details.append(f"- 混淆 {name}：`{value}`")
-    alpn = inbound["tls"].get("alpn")
+    alpn = tls.get("alpn")
     if alpn:
         details.append(f"- ALPN：`{alpn if isinstance(alpn, str) else ', '.join(alpn)}`")
-    return (
-        "# HY2 上游对接信息\n\n"
-        + "\n".join(details)
-        + f"\n\n## 公有证书\n\n```pem\n{certificate.strip()}\n```\n"
-    )
+    text = f"{title}\n\n" + "\n".join(details) + "\n"
+    if certificate:
+        text += f"\n## 公有证书\n\n```pem\n{certificate.strip()}\n```\n"
+    return text
 
 
-def vless_report(address: str, inbound: dict, user: dict, public_key: str) -> str:
+def vless_report(address: str, inbound: dict, public_key: str, title: str) -> str:
     """What a client needs to reach this host directly, in the formats the clients use."""
-    tls, port, flow = inbound["tls"], inbound["listen_port"], user.get("flow") or ""
-    short_id = (tls["reality"].get("short_id") or [""])[0]
+    tls, port = inbound["tls"], inbound.get("listen_port", "")
+    short_ids = tls["reality"].get("short_id") or [""]
+    short_ids = [short_ids] if isinstance(short_ids, str) else short_ids
+    short_ids = [str(item) for item in short_ids] if isinstance(short_ids, list) else [""]
+    short_id = short_ids[0] if short_ids else ""
+    users = [user for user in inbound.get("users") or [] if isinstance(user, dict)]
     details = [
         f"- 地址：`{address}`",
         f"- TCP 端口：`{port}`",
-        f"- UUID：`{user['uuid']}`",
-        *([f"- Flow：`{flow}`"] if flow else []),
-        f"- SNI：`{tls['server_name']}`",
+        f"- SNI：`{tls.get('server_name', '')}`",
         f"- 公钥：`{public_key}`",
-        f"- Short ID：`{short_id}`",
+        "- Short ID：" + "、".join(f"`{item}`" for item in short_ids),
     ]
-    outbound = {
-        "type": "vless",
-        "tag": "out-proxy",
-        "server": address,
-        "server_port": port,
-        "uuid": user["uuid"],
-        **({"flow": flow} if flow else {}),
-        "packet_encoding": "xudp",
-        "tls": {
-            "enabled": True,
-            "server_name": tls["server_name"],
-            "utls": {"enabled": True, "fingerprint": "chrome"},
-            "reality": {"enabled": True, "public_key": public_key, "short_id": short_id},
-        },
-    }
+    for user in users:
+        flow = user.get("flow") or ""
+        details.append(
+            f"- 用户 {user.get('name') or VLESS_USER}：UUID `{user.get('uuid', '')}`"
+            + (f"，Flow `{flow}`" if flow else "")
+        )
+    text = f"{title}\n\n" + "\n".join(details) + "\n"
     quote = json.dumps  # a JSON string is also a valid double-quoted YAML scalar
-    clash = [
-        f"- name: {quote(user.get('name') or VLESS_USER)}",
-        "  type: vless",
-        f"  server: {quote(address)}",
-        f"  port: {port}",
-        f"  uuid: {quote(user['uuid'])}",
-        "  udp: true",
-        "  tls: true",
-        *([f"  flow: {quote(flow)}"] if flow else []),
-        "  network: tcp",
-        "  packet-encoding: xudp",
-        f"  servername: {quote(tls['server_name'])}",
-        "  reality-opts:",
-        f"    public-key: {quote(public_key)}",
-        f"    short-id: {quote(short_id)}",
-        "  client-fingerprint: chrome",
-        "  smux:",
-        "    enabled: false",
-    ]
-    return (
-        "# VLESS+REALITY 直连信息\n\n"
-        + "\n".join(details)
-        + "\n\n## sing-box 客户端出站\n\n```json\n"
-        + json.dumps(outbound, ensure_ascii=False, indent=4)
-        + "\n```\n\n## Clash Verge 节点\n\n```yaml\n"
-        + "\n".join(clash)
-        + "\n```\n"
-    )
+    for user in users:
+        name, flow = user.get("name") or VLESS_USER, user.get("flow") or ""
+        suffix = f"（{name}）" if len(users) > 1 else ""
+        outbound = {
+            "type": "vless",
+            "tag": "out-proxy",
+            "server": address,
+            "server_port": port,
+            "uuid": user.get("uuid", ""),
+            **({"flow": flow} if flow else {}),
+            "packet_encoding": "xudp",
+            "tls": {
+                "enabled": True,
+                "server_name": tls.get("server_name", ""),
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {"enabled": True, "public_key": public_key, "short_id": short_id},
+            },
+        }
+        clash = [
+            f"- name: {quote(name)}",
+            "  type: vless",
+            f"  server: {quote(address)}",
+            f"  port: {port}",
+            f"  uuid: {quote(user.get('uuid', ''))}",
+            "  udp: true",
+            "  tls: true",
+            *([f"  flow: {quote(flow)}"] if flow else []),
+            "  network: tcp",
+            "  packet-encoding: xudp",
+            f"  servername: {quote(tls.get('server_name', ''))}",
+            "  reality-opts:",
+            f"    public-key: {quote(public_key)}",
+            f"    short-id: {quote(short_id)}",
+            "  client-fingerprint: chrome",
+            "  smux:",
+            "    enabled: false",
+        ]
+        text += (
+            f"\n## sing-box 客户端出站{suffix}\n\n```json\n"
+            + json.dumps(outbound, ensure_ascii=False, indent=4)
+            + f"\n```\n\n## Clash Verge 节点{suffix}\n\n```yaml\n"
+            + "\n".join(clash)
+            + "\n```\n"
+        )
+    return text
+
+
+def render_report(
+    address: str,
+    config: dict,
+    base_dir: Path,
+    public_keys: dict,
+    sources: dict | None = None,
+) -> str:
+    """relay-info.md: what the relay and direct clients need, for every HY2 and REALITY inbound.
+
+    `sources` maps certificate paths to staged copies not yet deployed.
+    """
+    sources = sources or {}
+    inbounds = list(enumerate(config.get("inbounds", [])))
+    hy2 = [inbound for _, inbound in inbounds if inbound.get("type") == "hysteria2"]
+    reality = [(index, inbound) for index, inbound in inbounds if is_reality(inbound)]
+    parts = []
+    for inbound in hy2:
+        title = "# HY2 上游对接信息" + (f"（{inbound.get('tag', '')}）" if len(hy2) > 1 else "")
+        certificate = report_certificate(inbound, base_dir, sources)
+        parts.append(hy2_report(address, inbound, certificate, title))
+    for index, inbound in reality:
+        label = inbound_label(inbound, index)
+        title = "# VLESS+REALITY 直连信息" + (f"（{label}）" if len(reality) > 1 else "")
+        parts.append(vless_report(address, inbound, public_keys.get(label, ""), title))
+    if not parts:
+        return f"# 对接信息\n\n- 地址：`{address}`\n\n配置里没有 HY2 或 VLESS+REALITY 入站。\n"
+    return "\n".join(parts)
 
 
 NFT_TABLE = "auto_proxy"  # "table inet auto_proxy" belongs to this script alone
@@ -556,7 +668,7 @@ def parse_networks(text: str) -> list:
         except ValueError as error:
             raise InstallError(f"{item} 不是有效的 IP 或网段，不支持域名。") from error
         if network.prefixlen == 0:
-            raise InstallError(f"{item} 等于不限制来源；不需要白名单就选 n。")
+            raise InstallError(f"{item} 等于不限制来源；不需要白名单就关掉它。")
         if ipaddress.ip_interface(item).ip != network.network_address:
             raise InstallError(f"{item} 的主机位不为 0，网段应写成 {network}。")
         networks.append(network)
@@ -569,11 +681,15 @@ def parse_networks(text: str) -> list:
     ]
 
 
-def format_networks(networks: list) -> str:
-    return ", ".join(
+def network_list(networks: list) -> list[str]:
+    return [
         str(item.network_address) if item.prefixlen == item.max_prefixlen else str(item)
         for item in networks
-    )
+    ]
+
+
+def format_networks(networks: list) -> str:
+    return ", ".join(network_list(networks))
 
 
 def read_whitelist(path: Path) -> tuple[int, list] | None:
@@ -616,6 +732,24 @@ def whitelist_rules(port: int, networks: list) -> str:
     )
 
 
+def find_hy2(config: dict, tag) -> dict | None:
+    for inbound in config.get("inbounds", []):
+        if tag and inbound.get("tag") == tag and inbound.get("type") == "hysteria2":
+            return inbound
+    return None
+
+
+def hy2_port(config: dict, tag) -> int:
+    """The UDP port of the HY2 inbound a whitelist protects."""
+    inbound = find_hy2(config, tag)
+    if inbound is None:
+        raise InstallError(f"白名单指定的 {tag} 不是配置里的 HY2 入站。")
+    try:
+        return validate_port(inbound.get("listen_port"))
+    except InstallError as error:
+        raise InstallError(f"HY2 入站 {tag} 的 listen_port 无效：{error}") from error
+
+
 SERVICE = "sing-box.service"
 
 
@@ -649,6 +783,10 @@ class Layout:
     @property
     def whitelist_dropin(self) -> Path:
         return self.at(f"/etc/systemd/system/{SERVICE}.d/auto-proxy-whitelist.conf")
+
+    @property
+    def backups(self) -> Path:
+        return self.at("/var/backups/auto-proxy")
 
 
 @dataclass
@@ -834,6 +972,34 @@ def check_port(
     return True
 
 
+UDP_INBOUNDS = ("hysteria2", "hysteria", "tuic")
+TCP_INBOUNDS = ("vless", "vmess", "trojan", "anytls", "shadowtls")
+
+
+def inbound_ports(config: dict) -> list[tuple[int, str]]:
+    """Ports sing-box must listen on once restarted, for inbound types whose transport is known."""
+    ports = []
+    for inbound in config.get("inbounds", []):
+        port, kind = inbound.get("listen_port"), inbound.get("type")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            continue
+        transport = inbound.get("transport")
+        quic = isinstance(transport, dict) and transport.get("type") == "quic"
+        if kind in UDP_INBOUNDS or (kind in TCP_INBOUNDS and quic):
+            ports.append((port, "udp"))
+        elif kind in TCP_INBOUNDS:
+            ports.append((port, "tcp"))
+    return list(dict.fromkeys(ports))
+
+
+def port_label(inbound: dict) -> str:
+    ports = inbound_ports({"inbounds": [inbound]})
+    if ports:
+        return f"{ports[0][1].upper()} {ports[0][0]}"
+    port = inbound.get("listen_port")
+    return f"端口 {port}" if isinstance(port, int) and not isinstance(port, bool) else ""
+
+
 @dataclass
 class Change:
     path: Path
@@ -848,6 +1014,21 @@ class Whitelist:
     networks: list  # sources allowed to reach the HY2 port; empty means no whitelist
     existed: bool  # this script's whitelist files were already on the host
     nft: str = ""  # set whenever the kernel table may need loading or removing
+
+
+@dataclass
+class Deployment:
+    """Everything one deployment writes, checked and applied as one transaction."""
+
+    config: dict
+    address: str
+    files: list[Change] = field(default_factory=list)  # key and certificate files
+    removals: list[Path] = field(default_factory=list)
+    whitelist: Whitelist | None = None  # None leaves the whitelist files and table alone
+    whitelist_tag: str | None = None  # the HY2 inbound the whitelist protects
+    udp_buffer: dict = field(default_factory=dict)
+    bbr: bool = False
+    watched: list[Path] = field(default_factory=list)  # backed up for reference only
 
 
 def atomic_copy(source: Path, target: Path, mode: int, uid: int, gid: int) -> None:
@@ -1022,7 +1203,8 @@ def prepare_binary(runner: Runner, service: Service, architecture: str, stage: P
         candidates.append(Path(found))
     for candidate in dict.fromkeys(candidates):
         if binary_version(candidate, runner) == SING_BOX_VERSION:
-            say(f"复用已有 sing-box {SING_BOX_VERSION}：{candidate}")
+            if not service.exists or candidate != service.binary:
+                say(f"复用已有 sing-box {SING_BOX_VERSION}：{candidate}")
             return candidate.resolve()
     say(f"下载并校验 sing-box {SING_BOX_VERSION} / {architecture}…")
     metadata = stage / "release.json"
@@ -1204,6 +1386,73 @@ def credential_path(value: str | None, base: Path) -> Path | None:
     return (path if path.is_absolute() else base / path).resolve()
 
 
+# Config fields naming files that hold keys or certificates, from sing-box's schema. Other
+# "_path" fields name executables, caches or rule sets, which no export needs.
+CREDENTIAL_PATH_KEYS = frozenset(
+    (
+        "certificate_path",
+        "key_path",
+        "client_certificate_path",
+        "client_key_path",
+        "certificate_authority_path",
+        "crl_path",
+        "config_path",
+        "credential_path",
+        "private_key_path",
+        "static_key_path",
+        "mca_certificate_path",
+        "mca_key_path",
+        "secret_path",
+    )
+)
+
+
+def credential_refs(config) -> list[str]:
+    """Every key or certificate file the config names, as written there."""
+    found = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                if key not in CREDENTIAL_PATH_KEYS:
+                    walk(item)
+                    continue
+                for path in item if isinstance(item, list) else [item]:
+                    if isinstance(path, str) and path:
+                        found.append(path)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(config)
+    return list(dict.fromkeys(found))
+
+
+def rewrite_refs(config: dict, base: Path, mapping: dict) -> dict:
+    """A copy whose key and certificate paths point at staged files, to check before deploying."""
+    result = copy.deepcopy(config)
+
+    def swap(path):
+        target = credential_path(path, base)
+        return str(mapping[target]) if target in mapping else path
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                if key not in CREDENTIAL_PATH_KEYS:
+                    walk(item)
+                elif isinstance(item, list):
+                    node[key] = [swap(path) for path in item]
+                else:
+                    node[key] = swap(item)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(result)
+    return result
+
+
 def unit_quote(path: Path | str) -> str:
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -1313,6 +1562,300 @@ def bbr_supported(runner: Runner, available: list[str]) -> bool:
         return False
 
 
+# An export: the whole sing-box config, the key and certificate files it names, and the
+# host settings around it, in one JSON file that the menu's import deploys again.
+PROFILE_FORMAT = "auto-proxy"
+PROFILE_VERSION = 1
+PROFILE_FIELDS = (
+    "format",
+    "version",
+    "exported_at",
+    "sing_box_version",
+    "address",
+    "whitelist",
+    "tuning",
+    "reality_public_keys",
+    "config",
+    "files",
+)
+
+
+@dataclass
+class Profile:
+    """A checked export."""
+
+    config: dict
+    files: dict  # path as written in the config -> content
+    address: str = ""
+    whitelist: tuple | None = None  # (HY2 inbound tag, allowed networks)
+    bbr: bool = False
+    udp_buffer: bool = False
+    public_keys: dict = field(default_factory=dict)
+    sing_box_version: str = ""
+
+    def same_setup(self, current: Profile) -> bool:
+        """Whether deploying this changes nothing on a host that exports `current`.
+
+        Tuning set to false leaves the host as it is, so only a missing true counts.
+        """
+        return (
+            (self.config, self.files, self.address, self.whitelist)
+            == (current.config, current.files, current.address, current.whitelist)
+            and (current.bbr or not self.bbr)
+            and (current.udp_buffer or not self.udp_buffer)
+        )
+
+
+def encode_file(data: bytes):
+    """Text as an array of lines, like sing-box's inline certificates; anything else base64."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    if not text or "\x00" in text:
+        return {"base64": base64.b64encode(data).decode()}
+    return (text[:-1] if text.endswith("\n") else text).split("\n")
+
+
+def decode_file(name: str, value) -> bytes:
+    if isinstance(value, list) and all(isinstance(line, str) for line in value):
+        return ("\n".join(value) + "\n").encode()
+    if isinstance(value, dict) and set(value) == {"base64"} and isinstance(value["base64"], str):
+        try:
+            return base64.b64decode(value["base64"], validate=True)
+        except ValueError as error:
+            raise InstallError(f"files 里 {name} 的 base64 无效。") from error
+    raise InstallError(f'files 里 {name} 要写成字符串数组（每行一项）或 {{"base64": "..."}}。')
+
+
+def check_profile(value) -> Profile:
+    if not isinstance(value, dict) or value.get("format") != PROFILE_FORMAT:
+        raise InstallError(f'不是 auto-proxy 配置文件：format 必须是 "{PROFILE_FORMAT}"。')
+    version = value.get("version")
+    if isinstance(version, bool) or version != PROFILE_VERSION:
+        raise InstallError(f"不支持配置文件版本 {version!r}，这个版本的 bash.sh 只认 {PROFILE_VERSION}。")
+    unknown = [key for key in value if key not in PROFILE_FIELDS]
+    if unknown:
+        raise InstallError("配置文件有无法识别的字段：" + "、".join(unknown))
+    for key in ("exported_at", "sing_box_version", "address"):
+        if not isinstance(value.get(key) or "", str):
+            raise InstallError(f"{key} 必须是字符串。")
+    if "config" not in value:
+        raise InstallError("配置文件缺少 config。")
+    try:
+        config = check_config(copy.deepcopy(value["config"]))
+    except InstallError as error:
+        raise InstallError(f"config 无效：{error}") from error
+    if not isinstance(value.get("files", {}), dict):
+        raise InstallError("files 必须是对象：文件路径 → 内容。")
+    files = {}
+    for name, content in value.get("files", {}).items():
+        if not name:
+            raise InstallError("files 里有空的文件路径。")
+        files[name] = decode_file(name, content)
+    address = value.get("address") or ""
+    if address:
+        try:
+            address = validate_name(address)
+        except InstallError as error:
+            raise InstallError(f"address 无效：{error}") from error
+    whitelist = value.get("whitelist")
+    if whitelist is not None:
+        if (
+            not isinstance(whitelist, dict)
+            or set(whitelist) != {"inbound", "allow"}
+            or not isinstance(whitelist["inbound"], str)
+            or not whitelist["inbound"]
+            or not isinstance(whitelist["allow"], list)
+            or any(not isinstance(item, str) for item in whitelist["allow"])
+        ):
+            raise InstallError(
+                'whitelist 要写成 null 或 {"inbound": "HY2 入站 tag", "allow": ["IP 或网段"]}。'
+            )
+        try:
+            networks = parse_networks(" ".join(whitelist["allow"]))
+        except InstallError as error:
+            raise InstallError(f"whitelist.allow 无效：{error}") from error
+        whitelist = (whitelist["inbound"], networks)
+    tuning = value.get("tuning", {})
+    if not isinstance(tuning, dict) or any(
+        key not in ("bbr", "udp_buffer") or not isinstance(item, bool)
+        for key, item in tuning.items()
+    ):
+        raise InstallError('tuning 只能有 "bbr" 和 "udp_buffer"，值是 true 或 false。')
+    keys = value.get("reality_public_keys", {})
+    if not isinstance(keys, dict) or any(not isinstance(item, str) for item in keys.values()):
+        raise InstallError("reality_public_keys 必须是对象：入站 tag → 公钥。")
+    return Profile(
+        config=config,
+        files=files,
+        address=address,
+        whitelist=whitelist,
+        bbr=tuning.get("bbr", False),
+        udp_buffer=tuning.get("udp_buffer", False),
+        public_keys=dict(keys),
+        sing_box_version=value.get("sing_box_version") or "",
+    )
+
+
+def profile_text(profile: dict) -> str:
+    return json.dumps(profile, ensure_ascii=False, indent=4) + "\n"
+
+
+# Changing these does not change what gets deployed: they are notes or derived values.
+DIFF_SKIP = ("exported_at", "sing_box_version", "tuning", "reality_public_keys")
+
+
+def masked(value):
+    if isinstance(value, dict):
+        return {key: "***" if key == "private_key" else masked(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [masked(item) for item in value]
+    return value
+
+
+def brief(value) -> str:
+    text = json.dumps(masked(value), ensure_ascii=False)
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
+def describe_changes(old, new, path: str = "") -> list[str]:
+    """One line per changed value, by JSON path; private keys and file contents stay hidden."""
+    if path == "files" and isinstance(old, dict) and isinstance(new, dict):
+        lines = []
+        for name in dict.fromkeys([*old, *new]):
+            if name not in new:
+                lines.append(f"files.{name}：删除")
+            elif name not in old:
+                lines.append(f"files.{name}：新增")
+            elif old[name] != new[name]:
+                lines.append(f"files.{name}：内容变化")
+        return lines
+    if isinstance(old, dict) and isinstance(new, dict):
+        lines = []
+        for key in dict.fromkeys([*old, *new]):
+            if not path and key in DIFF_SKIP:
+                continue
+            child = f"{path}.{key}" if path else key
+            if key not in new:
+                lines.append(f"{child}：删除 {brief(old[key])}")
+            elif key not in old:
+                lines.append(f"{child}：新增 {brief(new[key])}")
+            else:
+                lines.extend(describe_changes(old[key], new[key], child))
+        return lines
+    if isinstance(old, list) and isinstance(new, list):
+        lines = []
+        for index in range(max(len(old), len(new))):
+            child = f"{path}[{index}]"
+            if index >= len(new):
+                lines.append(f"{child}：删除 {brief(old[index])}")
+            elif index >= len(old):
+                lines.append(f"{child}：新增 {brief(new[index])}")
+            else:
+                lines.extend(describe_changes(old[index], new[index], child))
+        return lines
+    if type(old) is type(new) and old == new:
+        return []
+    if path.rsplit(".", 1)[-1] == "private_key":
+        return [f"{path}：已更换"]
+    return [f"{path}：{brief(old)} → {brief(new)}"]
+
+
+KIND_NAMES = {"hysteria2": "HY2"}
+
+
+def describe_plan(plan: Deployment, profile: Profile) -> list[str]:
+    """An overview of what an import or edit deploys."""
+    lines = [f"地址：{plan.address}"]
+    for index, inbound in enumerate(plan.config.get("inbounds", [])):
+        kind = inbound.get("type")
+        parts = ["VLESS+REALITY" if is_reality(inbound) else KIND_NAMES.get(kind, str(kind))]
+        if port_label(inbound):
+            parts.append(port_label(inbound))
+        users = [
+            str(user.get("name") or "未命名")
+            for user in inbound.get("users") or []
+            if isinstance(user, dict)
+        ]
+        if users:
+            parts.append("用户 " + "、".join(users))
+        lines.append(f"入站 {inbound_label(inbound, index)}：" + "，".join(parts))
+    outbounds = []
+    for outbound in plan.config.get("outbounds") or []:
+        if isinstance(outbound, dict):
+            text = f"{outbound.get('tag', '未命名')}（{outbound.get('type', '?')}"
+            if outbound.get("server"):
+                text += f" → {outbound['server']}:{outbound.get('server_port', '')}"
+            outbounds.append(text + "）")
+    if outbounds:
+        lines.append("出站：" + "、".join(outbounds))
+    if plan.whitelist is None:
+        lines.append("HY2 白名单：不改动")
+    elif plan.whitelist.networks:
+        allowed = format_networks(plan.whitelist.networks)
+        lines.append(f"HY2 白名单：{plan.whitelist_tag} 只放行 {allowed}")
+    else:
+        lines.append("HY2 白名单：不启用" + ("，删除现有白名单" if plan.whitelist.existed else ""))
+    if profile.files:
+        names = "、".join(profile.files)
+        lines.append(f"密钥和证书文件：{names}（需要写入 {len(plan.files)} 个）")
+    lines.append(
+        "TCP BBR："
+        + ("开启" if plan.bbr else "不改动")
+        + "；UDP 缓冲区："
+        + ("调大" if plan.udp_buffer else "不改动")
+    )
+    return lines
+
+
+def find_editor() -> list[str]:
+    """sudo drops $EDITOR, so Debian's "editor" alternative is the usual pick."""
+    candidates = [os.environ.get("VISUAL"), os.environ.get("EDITOR"), "editor", "nano", "vim", "vi"]
+    for candidate in candidates:
+        try:
+            command = shlex.split(candidate or "")
+        except ValueError:
+            continue
+        if command and shutil.which(command[0]):
+            return command
+    raise InstallError("找不到编辑器，请先安装 nano（apt-get install nano）。")
+
+
+def sudo_owner() -> tuple[int, int] | None:
+    try:
+        uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    except (KeyError, ValueError):
+        return None
+    return (uid, gid) if uid else None
+
+
+def write_export(path: Path, text: str, *, force: bool) -> Path:
+    """A 0600 file owned by whoever ran sudo, so they can copy it off the host."""
+    if path.is_dir():
+        raise InstallError(f"{path} 是目录，请给出文件名。")
+    if (path.exists() or path.is_symlink()) and not force:
+        raise InstallError(f"{path} 已存在，没有覆盖。")
+    try:
+        descriptor, name = tempfile.mkstemp(prefix=".auto-proxy-export-", dir=path.parent)
+    except OSError as error:
+        raise InstallError(f"无法写入 {path.parent}：{error}") from error
+    temp = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(text.encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        owner = sudo_owner()
+        if owner:
+            os.chown(temp, *owner)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)  # replaces a symlink itself instead of writing through it
+    finally:
+        temp.unlink(missing_ok=True)
+    return path.absolute()
+
+
 class Installer:
     def __init__(
         self,
@@ -1340,28 +1883,34 @@ class Installer:
             cwd=service.cwd,
         )
 
+    def detect_address(self) -> str:
+        try:
+            result = self.runner.run(
+                [
+                    "curl",
+                    "-4",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--proto",
+                    "=https",
+                    "--connect-timeout",
+                    "3",
+                    "--max-time",
+                    "8",
+                    "https://api.ipify.org",
+                ],
+                timeout=10,
+            )
+            return str(ipaddress.IPv4Address(result.stdout.strip()))
+        except (InstallError, ValueError):
+            self.signals.checkpoint()  # Ctrl-C during the probe still stops
+            return ""
+
     def address(self, default: str | None) -> str:
         if not default:
-            try:
-                result = self.runner.run(
-                    [
-                        "curl",
-                        "-4",
-                        "--fail",
-                        "--silent",
-                        "--show-error",
-                        "--proto",
-                        "=https",
-                        "--connect-timeout",
-                        "3",
-                        "--max-time",
-                        "8",
-                        "https://api.ipify.org",
-                    ],
-                    timeout=10,
-                )
-                default = str(ipaddress.IPv4Address(result.stdout.strip()))
-            except (InstallError, ValueError):
+            default = self.detect_address()
+            if not default:
                 say("无法自动探测公网 IPv4，请手动输入中转机使用的地址。")
         while True:
             # Only a bad answer asks again; Ctrl-C or a closed terminal must still stop.
@@ -1370,6 +1919,18 @@ class Installer:
                 return validate_name(answer)
             except InstallError as error:
                 say(error)
+
+    def saved_address(self) -> str:
+        """The address the last deployment wrote into relay-info.md."""
+        try:
+            text = self.layout.report.read_text()
+        except (OSError, ValueError):
+            return ""
+        match = re.search(r"^- 地址：`([^`\n]+)`", text, re.MULTILINE)
+        try:
+            return validate_name(match[1]) if match else ""
+        except InstallError:
+            return ""
 
     def credentials(
         self,
@@ -1421,33 +1982,12 @@ class Installer:
         tls.update(enabled=True, server_name=sni)
         return user, certificate, key, False, watched
 
-    def plan_vless(
-        self, config: dict, options: argparse.Namespace, legacy_files: list[Path]
-    ) -> tuple[dict | None, int | None, bool]:
-        """Ask first whether clients may also reach this host directly over VLESS+REALITY.
-
-        Returns the inbound to manage and its index, or whether to clean up old setups.
-        """
-        found = any(is_reality(item) for item in config.get("inbounds", []))
-        preset = options.vless_port is not None or bool(options.reality_target)
-        if self.prompt.confirm(
-            "启用 VLESS+REALITY 直连入站？客户端可以不经中转、走 TCP 直接连本机", found or preset
-        ):
-            inbound, index = choose_reality(config, self.prompt)
-            return inbound, index, False
-        cleanup = (found or any(path.exists() for path in legacy_files)) and self.prompt.confirm(
-            "检测到旧 VLESS/REALITY 或 keypair.txt、uuid.txt，清理这些内容？", False
-        )
-        return None, None, cleanup
-
-    def vless_port(self, inbound: dict, default: int | None, service: Service) -> int:
-        if default is None:
-            default = inbound.get("listen_port", 443)
+    def ask_port(self, message: str, default, protocol: str, service: Service) -> int:
         while True:
-            answer = self.prompt.ask("确认 VLESS+REALITY TCP 端口", str(default))
+            answer = self.prompt.ask(message, str(default))
             try:
                 port = validate_port(answer)
-                check_port(self.runner, port, service, self.layout.at("/proc"), protocol="tcp")
+                check_port(self.runner, port, service, self.layout.at("/proc"), protocol=protocol)
                 return port
             except InstallError as error:
                 self.signals.checkpoint()  # an interrupted ss stops, a taken port asks again
@@ -1481,8 +2021,8 @@ class Installer:
             except InstallError as error:
                 self.signals.checkpoint()
                 say(error)
-                if not self.prompt.confirm("换一个伪装站点？选 n 取消安装", True):
-                    raise InstallError("已取消安装，原配置未修改。") from error
+                if not self.prompt.confirm("换一个伪装站点？选 n 放弃", True):
+                    raise InstallError("已放弃，原配置未修改。") from error
         handshake.update(server=server, server_port=port)
         tls.update(enabled=True, server_name=name)
         reality.update(enabled=True, handshake=handshake)
@@ -1496,7 +2036,7 @@ class Installer:
             users = [{"name": VLESS_USER, "flow": VLESS_FLOW}]
             inbound["users"] = users
         choice = self.prompt.choose(
-            "请选择要写进对接信息的 VLESS 用户：",
+            "请选择需要复用或更新 UUID 的 VLESS 用户：",
             [str(user.get("name") or f"用户 {index + 1}") for index, user in enumerate(users)],
         )
         user = users[choice]
@@ -1538,6 +2078,21 @@ class Installer:
         )
         return user, reality_public_key(self.runner, reality["private_key"], stage)
 
+    def reality_keys(self, config: dict) -> dict[str, str]:
+        """The public key of every REALITY inbound, by tag."""
+        keys = {}
+        with tempfile.TemporaryDirectory(prefix="auto-proxy-") as directory:
+            for index, inbound in enumerate(config.get("inbounds", [])):
+                if not is_reality(inbound):
+                    continue
+                label = inbound_label(inbound, index)
+                private_key = inbound["tls"]["reality"].get("private_key")
+                try:
+                    keys[label] = reality_public_key(self.runner, private_key, Path(directory))
+                except InstallError as error:
+                    raise InstallError(f"入站 {label}：{error}") from error
+        return keys
+
     def runtime_service(self, service: Service) -> Service:
         result = self.runner.run(
             [
@@ -1555,25 +2110,22 @@ class Installer:
             control_group=values.get("ControlGroup", ""),
         )
 
-    def wait_ready(self, service: Service, port: int, tcp_port: int | None = None) -> None:
+    def wait_ready(self, service: Service, ports: list[tuple[int, str]]) -> None:
         proc = self.layout.at("/proc")
         stable = 0
         for _ in range(20):
             current = self.runtime_service(service)
-            listening = (
-                current.active
-                and check_port(self.runner, port, current, proc, required=True)
-                and (
-                    tcp_port is None
-                    or check_port(
-                        self.runner, tcp_port, current, proc, required=True, protocol="tcp"
-                    )
-                )
+            listening = current.active and all(
+                check_port(self.runner, port, current, proc, required=True, protocol=protocol)
+                for port, protocol in ports
             )
             stable = stable + 1 if listening else 0
             if stable == 3:
-                ports = "HY2 UDP 端口" + ("和 VLESS TCP 端口" if tcp_port is not None else "")
-                say(f"本机检查通过：配置有效，服务运行中，{ports}由该服务监听。")
+                names = "、".join(f"{protocol.upper()} {port}" for port, protocol in ports)
+                say(
+                    "本机检查通过：配置有效，服务运行中"
+                    + (f"，{names} 由该服务监听。" if names else "。")
+                )
                 return
             time.sleep(0.5)
         raise InstallError("服务未能持续运行并监听目标端口。")
@@ -1661,14 +2213,11 @@ class Installer:
             else:
                 say(f"现有白名单文件 {rules} 无法识别，保留的话按这次输入重写。")
 
-        def without_whitelist() -> Whitelist:
+        if not self.prompt.confirm(
+            f"HY2 UDP {port} 启用 IP 白名单？只放行中转机，没有云安全组的机器建议开", existed
+        ):
             # Removing an old whitelist needs nft too, to drop its kernel table.
             return Whitelist([], existed, (shutil.which("nft") or "") if existed else "")
-
-        if not self.prompt.confirm(
-            f"给 HY2 UDP {port} 加 IP 白名单？只放行中转机，没有云安全组的机器建议开", existed
-        ):
-            return without_whitelist()
         # A killed dpkg leaves apt broken until repaired, so Ctrl-C waits for this step.
         # Only signals from this step count; earlier probes may have swallowed one.
         try:
@@ -1676,10 +2225,7 @@ class Installer:
                 nft = self.ensure_nft()
         except InstallError as error:
             self.signals.checkpoint()  # interrupted: stop instead of calling nft unusable
-            say(f"白名单要用的 nftables 用不了：{error}")
-            if not self.prompt.confirm("不加白名单，继续安装？", False):
-                raise InstallError("已取消安装，原配置未修改。") from error
-            return without_whitelist()
+            raise InstallError(f"白名单要用的 nftables 用不了，没有改动：{error}") from error
         self.signals.checkpoint()
         while True:
             answer = self.prompt.ask(
@@ -1693,7 +2239,9 @@ class Installer:
         say(f"白名单：{format_networks(networks)}")
         return Whitelist(networks, existed, nft)
 
-    def whitelist_changes(self, whitelist: Whitelist, port: int, stage: Path) -> list[Change]:
+    def whitelist_changes(
+        self, whitelist: Whitelist, port: int | None, stage: Path
+    ) -> list[Change]:
         paths = (self.layout.whitelist, self.layout.whitelist_dropin)
         if not whitelist.networks:
             return [Change(path, None) for path in paths if path.exists()]
@@ -1703,7 +2251,7 @@ class Installer:
         dropin.write_text(whitelist_dropin(whitelist.nft, paths[0]))
         return [Change(paths[0], rules), Change(paths[1], dropin, 0o644)]
 
-    def sync_whitelist(self, whitelist: Whitelist, port: int) -> None:
+    def sync_whitelist(self, whitelist: Whitelist, port: int | None) -> None:
         """sing-box loaded the new rules before starting: confirm them, or drop a removed table."""
         if not whitelist.nft:
             return
@@ -1726,32 +2274,64 @@ class Installer:
             return [f"恢复 HY2 白名单失败：{error}"]
         return []
 
-    def plan_bbr(self, vless: bool = False) -> bool:
-        """Ask before deploying, so nothing after the deployment waits for the terminal."""
+    def current_whitelist(self, config: dict, warn=say) -> dict | None:
+        """The deployed whitelist as a profile entry, tied to the HY2 inbound it protects."""
+        rules, dropin = self.layout.whitelist, self.layout.whitelist_dropin
+        if not rules.exists() and not dropin.exists():
+            return None
+        found = read_whitelist(rules)
+        if not found:
+            warn(f"注意：白名单文件 {rules} 无法识别，没有导出。")
+            return None
+        port, networks = found
+        for inbound in config.get("inbounds", []):
+            if (
+                inbound.get("type") == "hysteria2"
+                and inbound.get("listen_port") == port
+                and inbound.get("tag")
+            ):
+                return {"inbound": inbound["tag"], "allow": network_list(networks)}
+        warn(f"注意：白名单管的是 UDP {port}，配置里没有带 tag 的 HY2 入站用这个端口，没有导出。")
+        return None
+
+    def bbr_enabled(self) -> bool:
         try:
             current = {key: proc_sys(self.layout, key).read_text().strip() for key in BBR_SETTINGS}
+        except OSError:
+            return False
+        boot = {key: value for key, (value, _) in boot_sysctl(self.layout).items()}
+        return current == BBR_SETTINGS and boot == BBR_SETTINGS
+
+    def bbr_check(self) -> tuple[bool, str, list[str]]:
+        """Whether system BBR can be turned on: (possible, why not, settings it overrides)."""
+        if self.bbr_enabled():
+            return False, "系统 TCP BBR 已开启，保持不变。", []
+        try:
+            for key in BBR_SETTINGS:
+                proc_sys(self.layout, key).read_text()
             available = proc_sys(self.layout, "net.ipv4.tcp_available_congestion_control")
             choices = available.read_text().split()
         except OSError:
-            say("读取不到内核网络参数，跳过系统 BBR。")
-            return False
-        boot = {key: value for key, (value, _) in boot_sysctl(self.layout).items()}
-        if current == BBR_SETTINGS and boot == BBR_SETTINGS:
-            say("系统 TCP BBR 已开启，保持不变。")
-            return False
+            return False, "读取不到内核网络参数，跳过系统 BBR。", []
         container = detect_container(self.runner)
         if container:
-            say(f"容器环境（{container}）的内核参数归宿主机管，跳过系统 BBR。")
-            return False
+            return False, f"容器环境（{container}）的内核参数归宿主机管，跳过系统 BBR。", []
         if not bbr_supported(self.runner, choices):
-            say("当前内核没有 BBR 模块，跳过系统 BBR。")
-            return False
+            return False, "当前内核没有 BBR 模块，跳过系统 BBR。", []
         vendor = {self.layout.at(directory) for directory in VENDOR_SYSCTL_DIRS}
         conflicts = [
             f"  {path}：{key} = {value}"
             for key, (value, path) in boot_sysctl(self.layout, self.layout.at(BBR_FILE)).items()
             if value != BBR_SETTINGS[key] and path.parent not in vendor
         ]
+        return True, "", conflicts
+
+    def plan_bbr(self, vless: bool = False) -> bool:
+        """Ask before deploying, so nothing after the deployment waits for the terminal."""
+        possible, reason, conflicts = self.bbr_check()
+        if not possible:
+            say(reason)
+            return False
         if conflicts:
             say("现有配置里设了别的值，开启后会被覆盖：\n" + "\n".join(conflicts))
         note = "VLESS 走 TCP 会受益" if vless else "只影响本机 TCP"
@@ -1799,36 +2379,55 @@ class Installer:
             if value != BBR_SETTINGS[key]:
                 say(f"注意：{path} 排在后面，重启后 {key} 会变成 {value}。")
 
-    def plan_udp_buffer(self) -> dict[str, str]:
-        """Ask before deploying. Returns the limits to set; never lowers an existing one."""
+    def udp_buffer_enabled(self) -> bool:
         try:
             current = {
                 key: as_int(proc_sys(self.layout, key).read_text().strip())
                 for key in UDP_BUFFER_KEYS
             }
         except OSError:
-            say("读取不到内核网络参数，跳过 UDP 缓冲区。")
-            return {}
+            return False
         boot = {
             key: as_int(value)
             for key, (value, _) in boot_sysctl(self.layout, keys=UDP_BUFFER_KEYS).items()
         }
-        if all(
+        return all(
             current[key] >= UDP_BUFFER_SIZE and boot.get(key, 0) >= UDP_BUFFER_SIZE
             for key in UDP_BUFFER_KEYS
-        ):
-            say("UDP 缓冲区上限已足够，保持不变。")
-            return {}
+        )
+
+    def udp_buffer_check(self) -> tuple[dict[str, str], str]:
+        """The limits to set, never lowering an existing one, or why there are none."""
+        if self.udp_buffer_enabled():
+            return {}, "UDP 缓冲区上限已足够，保持不变。"
+        try:
+            current = {
+                key: as_int(proc_sys(self.layout, key).read_text().strip())
+                for key in UDP_BUFFER_KEYS
+            }
+        except OSError:
+            return {}, "读取不到内核网络参数，跳过 UDP 缓冲区。"
+        boot = {
+            key: as_int(value)
+            for key, (value, _) in boot_sysctl(self.layout, keys=UDP_BUFFER_KEYS).items()
+        }
         container = detect_container(self.runner)
         if container:
-            say(f"容器环境（{container}）的内核参数归宿主机管，跳过 UDP 缓冲区。")
-            return {}
-        if not self.prompt.confirm("调大 UDP 缓冲区上限？HY2 走 QUIC，系统默认 208KB 会限制吞吐"):
-            return {}
+            return {}, f"容器环境（{container}）的内核参数归宿主机管，跳过 UDP 缓冲区。"
         return {
             key: str(max(UDP_BUFFER_SIZE, current[key], boot.get(key, 0)))
             for key in UDP_BUFFER_KEYS
-        }
+        }, ""
+
+    def plan_udp_buffer(self) -> dict[str, str]:
+        """Ask before deploying. Returns the limits to set; never lowers an existing one."""
+        settings, reason = self.udp_buffer_check()
+        if not settings:
+            say(reason)
+            return {}
+        if not self.prompt.confirm("调大 UDP 缓冲区上限？HY2 走 QUIC，系统默认 208KB 会限制吞吐"):
+            return {}
+        return settings
 
     def apply_udp_buffer(self, transaction: Transaction, stage: Path, settings: dict) -> None:
         """Best effort, before sing-box restarts so HY2 opens its sockets with the new limits.
@@ -1877,176 +2476,812 @@ class Installer:
             if as_int(value) < as_int(settings[key]):
                 say(f"注意：{path} 排在后面，重启后 {key} 会变成 {value}。")
 
-    def install(self, options: argparse.Namespace, architecture: str) -> Path:
+    def deploy(
+        self,
+        plan: Deployment,
+        service: Service,
+        binary: Path,
+        stage: Path,
+        *,
+        title: str,
+        confirm=None,
+        show_report: bool = True,
+    ) -> Path:
+        """Check the staged result, then back up, apply, restart and verify, or roll back.
+
+        `confirm`, when given, is asked after the checks and before anything changes.
+        """
+        proc = self.layout.at("/proc")
+        ports = inbound_ports(plan.config)
+        for port, protocol in ports:
+            check_port(self.runner, port, service, proc, protocol=protocol)
+        # Without one, the deployed whitelist stays exactly as it is.
+        whitelist = plan.whitelist or Whitelist([], False)
+        whitelist_port = hy2_port(plan.config, plan.whitelist_tag) if whitelist.networks else None
+        sources = {change.path.resolve(): change.source for change in plan.files}
+        validation_file = stage / "validate.json"
+        validation_file.write_bytes(json_bytes(rewrite_refs(plan.config, service.base_dir, sources)))
+        self.command_check(binary, validation_file, service)
+        say("临时配置检查通过。")
+        if confirm is not None and not confirm():
+            raise InstallError("已取消，原配置未修改。")
+        if whitelist.networks and not whitelist.nft:
+            # A killed dpkg leaves apt broken until repaired, so Ctrl-C waits for this step.
+            try:
+                with self.signals.deferred():
+                    whitelist.nft = self.ensure_nft()
+            except InstallError as error:
+                self.signals.checkpoint()
+                raise InstallError(f"白名单要用的 nftables 用不了，原配置未修改：{error}") from error
+            self.signals.checkpoint()
+        changes = []
+        if plan.whitelist is not None:
+            changes = self.whitelist_changes(whitelist, whitelist_port, stage)
+        changes.extend(plan.files)
+        config_file = stage / "config.json"
+        config_file.write_bytes(json_bytes(plan.config))
+        changes.append(Change(service.config, config_file, uid=service.uid, gid=service.gid))
+        if binary.resolve() != service.binary.resolve():
+            changes.insert(0, Change(service.binary, binary, 0o755))
+        if not service.exists:
+            unit = stage / SERVICE
+            unit.write_text(managed_unit(service.binary, service.config))
+            changes.append(Change(self.layout.unit, unit, 0o644))
+        report = stage / "relay-info.md"
+        keys = self.reality_keys(plan.config)
+        report.write_text(render_report(plan.address, plan.config, service.base_dir, keys, sources))
+        changes.append(Change(self.layout.report, report))
+        changes.extend(Change(path, None) for path in plan.removals)
+        for change in changes:
+            change.path = change.path.resolve()
+        if len({change.path for change in changes}) != len(changes):
+            raise InstallError("配置、证书或输出路径发生冲突，已停止。")
+        try:
+            previous = load_config(service.config) if service.config.is_file() else {}
+        except InstallError:
+            previous = {}
+        old_reality = {
+            item.get("listen_port") for item in previous.get("inbounds", []) if is_reality(item)
+        }
+        opened = [
+            item.get("listen_port")
+            for item in plan.config.get("inbounds", [])
+            if is_reality(item) and item.get("listen_port") not in old_reality
+        ]
+        transaction = Transaction(self.layout.backups, service)
+        # The binary is only backed up when it is replaced: repeated runs stay small.
+        transaction.prepare(changes, [service.config, *service.files, *plan.watched])
+        touched_service = False
+        enabling_attempted = False
+        # From here on nothing waits for the terminal; signals wait for a checkpoint.
+        with self.signals.deferred():
+            try:
+                transaction.apply(changes)
+                self.command_check(service.binary, service.config, service)
+                self.signals.checkpoint()
+                if plan.udp_buffer:
+                    self.apply_udp_buffer(transaction, stage, plan.udp_buffer)
+                touched_service = True
+                self.runner.run(["systemctl", "daemon-reload"])
+                self.runner.run(["systemctl", "restart", SERVICE])
+                self.wait_ready(service, ports)
+                self.sync_whitelist(whitelist, whitelist_port)
+                if service.enabled != "enabled":
+                    enabling_attempted = True
+                    self.runner.run(["systemctl", "enable", SERVICE])
+                enabled = self.runner.run(["systemctl", "is-enabled", SERVICE]).stdout.strip()
+                if enabled != "enabled":
+                    raise InstallError("未能确认服务已设置为持久开机自启。")
+                self.signals.checkpoint()
+                transaction.status = "committed"
+                transaction.manifest()
+            except BaseException as error:
+                say(f"{title}未完成，正在恢复原文件和服务状态…", file=sys.stderr)
+                failures = self.rollback(
+                    transaction, service, whitelist, touched_service, enabling_attempted
+                )
+                if failures:
+                    raise InstallError(
+                        f"{error}\n回滚未完整完成，备份位于 {transaction.backup}\n"
+                        + "\n".join(failures)
+                    ) from error
+                raise InstallError(
+                    f"{error}\n已回滚本次部署变更；备份位于 {transaction.backup}"
+                ) from error
+            if whitelist.networks:
+                allowed = format_networks(whitelist.networks)
+                say(f"HY2 白名单已生效：UDP {whitelist_port} 只放行 {allowed}。")
+            elif whitelist.existed:
+                inbound = find_hy2(plan.config, plan.whitelist_tag)
+                if inbound:
+                    say(f"已删除 HY2 白名单，UDP {inbound.get('listen_port')} 对所有 IP 开放。")
+                else:
+                    say("已删除 HY2 白名单。")
+            for port in opened:
+                say(
+                    f"VLESS+REALITY 直连已开启：TCP {port} 对所有 IP 开放；"
+                    f"有云防火墙或安全组的机器，记得在控制台放行 TCP {port}。"
+                )
+            if plan.bbr:
+                self.apply_bbr(transaction, stage)
+            started = f"，sing-box {SING_BOX_VERSION} 已设置开机自启" if not service.exists else ""
+            say(f"\n{title}完成{started}。备份：{transaction.backup}")
+            say(f"对接文件：{self.layout.report}（0600）\n")
+            if show_report:
+                say(report.read_text())
+        return transaction.backup
+
+    def open_host(self, require: bool = False) -> tuple[Service, dict]:
+        """The sing-box service and its config, checked before a menu action changes them."""
         service = discover_service(self.runner, self.layout)
         check_unmanaged_processes(service, self.layout.at("/proc"))
         if service.active and not service.config.is_file():
             raise InstallError("正在运行的服务配置文件缺失，无法安全保留现有配置。")
-        config = load_config(service.config)
-        legacy_files = [service.config.parent / name for name in ("keypair.txt", "uuid.txt")]
-        vless, vless_index, cleanup = self.plan_vless(config, options, legacy_files)
-        if cleanup:
-            config = remove_reality(config)
-        vless_port = None
-        if vless is not None:
-            vless_port = self.vless_port(vless, options.vless_port, service)
-            vless["listen_port"] = vless_port
-            self.reality_target(vless, options.reality_target)
-        inbound, inbound_index = choose_inbound(config, self.prompt)
-        default_port = options.port if options.port is not None else inbound.get("listen_port", 443)
-        port = validate_port(self.prompt.ask("确认 HY2 UDP 端口", str(default_port)))
-        inbound["listen_port"] = port
-        sni = validate_name(
-            options.sni or inbound.get("tls", {}).get("server_name") or "hy2.internal"
-        )
-        check_port(self.runner, port, service, self.layout.at("/proc"))
-        address = self.address(options.address)
+        if require and not service.config.is_file():
+            raise InstallError("还没有安装，先在菜单里安装 HY2 或 VLESS+REALITY。")
+        return service, load_config(service.config)
+
+    def known_address(self) -> str:
+        """The address for relay-info.md, asked only when no earlier run recorded one."""
+        return self.saved_address() or self.address(None)
+
+    def redeploy(
+        self, service: Service, architecture: str, plan: Deployment, *, title: str, **options
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="auto-proxy-") as directory:
             stage = Path(directory)
             binary = prepare_binary(self.runner, service, architecture, stage)
-            user, certificate, key, reuse, watched = self.credentials(inbound, service, stage, sni)
-            vless_user, public_key = (
-                self.reality_credentials(vless, stage) if vless is not None else ({}, "")
+            self.deploy(plan, service, binary, stage, title=title, **options)
+
+    def guard(self, config: dict) -> None:
+        """Keep every HY2 and REALITY inbound behind the private-address rules."""
+        managed = [
+            inbound
+            for inbound in config.get("inbounds", [])
+            if inbound.get("type") == "hysteria2" or is_reality(inbound)
+        ]
+        if managed and private_guard(config, managed):
+            kinds = dict.fromkeys(
+                "HY2" if inbound.get("type") == "hysteria2" else "VLESS" for inbound in managed
             )
-            whitelist = self.plan_whitelist(port)
-            bbr = self.plan_bbr(vless is not None)
+            names = " 和 ".join(kinds)
+            say(f"已为 {names} 入站加上路由规则：拒绝访问本机、内网和云元数据地址。")
+
+    def kept_whitelist(self, config: dict, fallback: str | None) -> tuple[Whitelist | None, str | None]:
+        """The deployed whitelist, rebuilt for the HY2 inbound it protects after a change.
+
+        A whitelist whose port no HY2 inbound uses any more moves to `fallback`, the inbound
+        being configured; with nothing left to protect it is removed.
+        """
+        rules, dropin = self.layout.whitelist, self.layout.whitelist_dropin
+        if not rules.exists() and not dropin.exists():
+            return None, None
+        found = read_whitelist(rules)
+        if not found:
+            raise InstallError(f"白名单文件 {rules} 无法识别，先在菜单里重新配置白名单。")
+        port, networks = found
+        nft = shutil.which("nft") or ""
+        for inbound in config.get("inbounds", []):
+            if inbound.get("type") == "hysteria2" and inbound.get("listen_port") == port:
+                if inbound.get("tag"):
+                    return Whitelist(networks, True, nft), inbound["tag"]
+        if fallback and find_hy2(config, fallback):
+            return Whitelist(networks, True, nft), fallback
+        say("白名单保护的 HY2 入站没有了，白名单一起删除。")
+        return Whitelist([], True, nft), None
+
+    def hy2_files(
+        self, inbound: dict, service: Service, certificate: Path, key: Path
+    ) -> list[Change]:
+        """Put a new HY2 certificate pair beside the config, never over existing files."""
+        folder = service.config.parent
+        target_cert, target_key = folder / "hy2.crt", folder / "hy2.key"
+        if any(path.exists() or path.is_symlink() for path in (target_cert, target_key)):
+            stem = "hy2-" + secrets.token_hex(6)
+            target_cert, target_key = folder / f"{stem}.crt", folder / f"{stem}.key"
+        inbound["tls"].update(certificate_path=str(target_cert), key_path=str(target_key))
+        return [
+            Change(target_cert, certificate, uid=service.uid, gid=service.gid),
+            Change(target_key, key, uid=service.uid, gid=service.gid),
+        ]
+
+    def install_hy2(self, architecture: str) -> None:
+        """Install the HY2 inbound the relay connects to, or reconfigure it."""
+        service, config = self.open_host()
+        inbound, index = choose_inbound(config, self.prompt)
+        inbound["listen_port"] = self.ask_port(
+            "HY2 UDP 端口", inbound.get("listen_port", 443), "udp", service
+        )
+        sni = validate_name(inbound.get("tls", {}).get("server_name") or "hy2.internal")
+        address = self.address(self.saved_address() or None)
+        with tempfile.TemporaryDirectory(prefix="auto-proxy-") as directory:
+            stage = Path(directory)
+            binary = prepare_binary(self.runner, service, architecture, stage)
+            _, certificate, key, reuse, watched = self.credentials(inbound, service, stage, sni)
             udp_buffer = self.plan_udp_buffer()
-            changes = self.whitelist_changes(whitelist, port, stage)
-            if not reuse:
-                target_cert, target_key = (
-                    service.config.parent / "hy2.crt",
-                    service.config.parent / "hy2.key",
-                )
-                if (
-                    target_cert.exists()
-                    or target_key.exists()
-                    or target_cert.is_symlink()
-                    or target_key.is_symlink()
-                ):
-                    stem = "hy2-" + secrets.token_hex(6)
-                    target_cert, target_key = (
-                        service.config.parent / f"{stem}.crt",
-                        service.config.parent / f"{stem}.key",
-                    )
-                inbound["tls"].update(certificate_path=str(target_cert), key_path=str(target_key))
-                changes.extend(
-                    [
-                        Change(target_cert, certificate, uid=service.uid, gid=service.gid),
-                        Change(target_key, key, uid=service.uid, gid=service.gid),
-                    ]
-                )
+            files = [] if reuse else self.hy2_files(inbound, service, certificate, key)
             inbounds = config.setdefault("inbounds", [])
-            if inbound_index is None:
+            if index is None:
                 inbounds.append(inbound)
-                inbound_index = len(inbounds) - 1
             else:
-                inbounds[inbound_index] = inbound
-            guarded = [inbound]
-            if vless is not None:
-                if vless_index is None:
-                    inbounds.append(vless)
-                else:
-                    inbounds[vless_index] = vless
-                guarded.append(vless)
-            if private_guard(config, guarded):
-                names = "HY2 和 VLESS" if vless is not None else "HY2"
-                say(f"已为 {names} 入站加上路由规则：拒绝访问本机、内网和云元数据地址。")
-            staged_config = copy.deepcopy(config)
-            staged_inbound = staged_config["inbounds"][inbound_index]
-            staged_inbound["tls"].update(certificate_path=str(certificate), key_path=str(key))
-            validation_file = stage / "validate.json"
-            validation_file.write_bytes(json_bytes(staged_config))
-            self.command_check(binary, validation_file, service)
-            say("临时配置检查通过，准备备份并应用。")
-            config_file = stage / "config.json"
-            config_file.write_bytes(json_bytes(config))
-            changes.append(Change(service.config, config_file, uid=service.uid, gid=service.gid))
-            if binary.resolve() != service.binary.resolve():
-                changes.insert(0, Change(service.binary, binary, 0o755))
-            if not service.exists:
-                unit = stage / SERVICE
-                unit.write_text(managed_unit(service.binary, service.config))
-                changes.append(Change(self.layout.unit, unit, 0o644))
-            report = stage / "relay-info.md"
-            content = relay_report(address, inbound, user, public_certificate(certificate))
-            if vless is not None:
-                content += "\n" + vless_report(address, vless, vless_user, public_key)
-            report.write_text(content)
-            changes.append(Change(self.layout.report, report))
-            if cleanup:
-                serialized = json.dumps(config)
-                for path in legacy_files:
-                    if path.exists():
-                        if path.name in serialized:
-                            raise InstallError(f"配置仍引用 {path.name}，请先保留旧文件。")
-                        changes.append(Change(path, None))
-            for change in changes:
-                change.path = change.path.resolve()
-            if len({change.path for change in changes}) != len(changes):
-                raise InstallError("配置、证书或输出路径发生冲突，已停止安装。")
-            transaction = Transaction(self.layout.at("/var/backups/auto-proxy"), service)
-            transaction.prepare(changes, [service.config, service.binary, *service.files, *watched])
-            touched_service = False
-            enabling_attempted = False
-            # From here on nothing waits for the terminal; signals wait for a checkpoint.
-            with self.signals.deferred():
-                try:
-                    transaction.apply(changes)
-                    self.command_check(service.binary, service.config, service)
-                    self.signals.checkpoint()
-                    if udp_buffer:
-                        self.apply_udp_buffer(transaction, stage, udp_buffer)
-                    touched_service = True
-                    self.runner.run(["systemctl", "daemon-reload"])
-                    self.runner.run(["systemctl", "restart", SERVICE])
-                    self.wait_ready(service, port, vless_port)
-                    self.sync_whitelist(whitelist, port)
-                    if service.enabled != "enabled":
-                        enabling_attempted = True
-                        self.runner.run(["systemctl", "enable", SERVICE])
-                    enabled = self.runner.run(["systemctl", "is-enabled", SERVICE]).stdout.strip()
-                    if enabled != "enabled":
-                        raise InstallError("未能确认服务已设置为持久开机自启。")
-                    self.signals.checkpoint()
-                    transaction.status = "committed"
-                    transaction.manifest()
-                except BaseException as error:
-                    say("安装未完成，正在恢复原文件和服务状态…", file=sys.stderr)
-                    failures = self.rollback(
-                        transaction, service, whitelist, touched_service, enabling_attempted
-                    )
-                    if failures:
-                        raise InstallError(
-                            f"{error}\n回滚未完整完成，备份位于 {transaction.backup}\n"
-                            + "\n".join(failures)
-                        ) from error
-                    raise InstallError(
-                        f"{error}\n已回滚本次部署变更；备份位于 {transaction.backup}"
-                    ) from error
-                if whitelist.networks:
-                    allowed = format_networks(whitelist.networks)
-                    say(f"HY2 白名单已生效：UDP {port} 只放行 {allowed}。")
-                elif whitelist.existed:
-                    say(f"已删除 HY2 白名单，UDP {port} 对所有 IP 开放。")
-                if vless is not None:
-                    say(
-                        f"VLESS+REALITY 直连已开启：TCP {vless_port} 对所有 IP 开放；"
-                        f"有云防火墙或安全组的机器，记得在控制台放行 TCP {vless_port}。"
-                    )
-                if bbr:
-                    self.apply_bbr(transaction, stage)
-                say(
-                    f"\n安装完成，sing-box {SING_BOX_VERSION} 已设置开机自启。"
-                    f"备份：{transaction.backup}"
+                inbounds[index] = inbound
+            self.guard(config)
+            whitelist, tag = self.kept_whitelist(config, inbound["tag"])
+            plan = Deployment(
+                config=config,
+                address=address,
+                files=files,
+                whitelist=whitelist,
+                whitelist_tag=tag,
+                udp_buffer=udp_buffer,
+                watched=watched,
+            )
+            self.deploy(
+                plan, service, binary, stage, title="HY2 安装" if index is None else "HY2 配置"
+            )
+        if whitelist is None:
+            say("没有云安全组的机器，建议在菜单里给 HY2 配置白名单，只放行中转机。")
+
+    def remove_hy2(self, architecture: str) -> None:
+        service, config = self.open_host(require=True)
+        inbound, index = choose_inbound(config, self.prompt)
+        if index is None:
+            raise InstallError("没有 HY2 入站。")
+        label, port = inbound_label(inbound, index), inbound.get("listen_port", "?")
+        if not self.prompt.confirm(f"删除 HY2 入站 {label}（UDP {port}）？中转机会连不上这台机器", False):
+            say("没有删除。")
+            return
+        config = remove_inbounds(config, {index})
+        whitelist, tag = self.kept_whitelist(config, None)
+        plan = Deployment(
+            config=config, address=self.known_address(), whitelist=whitelist, whitelist_tag=tag
+        )
+        self.redeploy(service, architecture, plan, title="HY2 删除")
+
+    def install_reality(self, architecture: str) -> None:
+        """Install the VLESS+REALITY inbound clients reach this host on directly, or reconfigure it."""
+        service, config = self.open_host()
+        inbound, index = choose_reality(config, self.prompt)
+        inbound["listen_port"] = self.ask_port(
+            "VLESS+REALITY TCP 端口", inbound.get("listen_port", 443), "tcp", service
+        )
+        self.reality_target(inbound, None)
+        address = self.address(self.saved_address() or None)
+        with tempfile.TemporaryDirectory(prefix="auto-proxy-") as directory:
+            stage = Path(directory)
+            binary = prepare_binary(self.runner, service, architecture, stage)
+            self.reality_credentials(inbound, stage)
+            bbr = self.plan_bbr(vless=True)
+            inbounds = config.setdefault("inbounds", [])
+            if index is None:
+                inbounds.append(inbound)
+            else:
+                inbounds[index] = inbound
+            self.guard(config)
+            plan = Deployment(config=config, address=address, bbr=bbr)
+            title = "VLESS+REALITY 安装" if index is None else "VLESS+REALITY 配置"
+            self.deploy(plan, service, binary, stage, title=title)
+
+    def remove_reality(self, architecture: str) -> None:
+        service, config = self.open_host(require=True)
+        inbound, index = choose_reality(config, self.prompt)
+        if index is None:
+            raise InstallError("没有 VLESS+REALITY 入站。")
+        label, port = inbound_label(inbound, index), inbound.get("listen_port", "?")
+        if not self.prompt.confirm(
+            f"关闭 VLESS+REALITY 入站 {label}（TCP {port}）？直连的客户端会连不上", False
+        ):
+            say("没有改动。")
+            return
+        config = remove_inbounds(config, {index})
+        legacy = [
+            path
+            for path in (service.config.parent / name for name in ("keypair.txt", "uuid.txt"))
+            if path.exists()
+        ]
+        removals = []
+        if legacy and self.prompt.confirm("顺便清理旧的 keypair.txt、uuid.txt？", False):
+            serialized = json.dumps(config)
+            for path in legacy:
+                if path.name in serialized:
+                    raise InstallError(f"配置仍引用 {path.name}，请先保留旧文件。")
+                removals.append(path)
+        plan = Deployment(config=config, address=self.known_address(), removals=removals)
+        self.redeploy(service, architecture, plan, title="VLESS+REALITY 关闭")
+
+    def configure_whitelist(self, architecture: str) -> None:
+        service, config = self.open_host(require=True)
+        if not any(item.get("type") == "hysteria2" for item in config.get("inbounds", [])):
+            raise InstallError("还没有 HY2 入站，先在菜单里安装 HY2。")
+        inbound, index = choose_inbound(config, self.prompt)
+        if not inbound.get("tag"):
+            inbound["tag"] = unique_tag(config, "in-hy2-relay")
+            config["inbounds"][index] = inbound
+        port = validate_port(inbound.get("listen_port"))
+        found = read_whitelist(self.layout.whitelist)
+        whitelist = self.plan_whitelist(port)
+        both = self.layout.whitelist.exists() and self.layout.whitelist_dropin.exists()
+        if (whitelist.networks and both and found == (port, whitelist.networks)) or (
+            not whitelist.networks and not whitelist.existed
+        ):
+            say("白名单没有变化。")
+            return
+        plan = Deployment(
+            config=config,
+            address=self.known_address(),
+            whitelist=whitelist,
+            whitelist_tag=inbound["tag"],
+        )
+        self.redeploy(service, architecture, plan, title="白名单配置", show_report=False)
+
+    def configure_tuning(self, architecture: str) -> None:
+        service, config = self.open_host(require=True)
+        inbounds = config.get("inbounds", [])
+        bbr = self.plan_bbr(any(is_reality(item) for item in inbounds))
+        udp_buffer = {}
+        if any(item.get("type") == "hysteria2" for item in inbounds):
+            udp_buffer = self.plan_udp_buffer()
+        if not bbr and not udp_buffer:
+            say("没有需要改的。")
+            return
+        plan = Deployment(
+            config=config, address=self.known_address(), udp_buffer=udp_buffer, bbr=bbr
+        )
+        self.redeploy(service, architecture, plan, title="系统调优", show_report=False)
+
+    def hy2_menu(self, architecture: str) -> None:
+        _, config = self.open_host()
+        if not any(item.get("type") == "hysteria2" for item in config.get("inbounds", [])):
+            self.install_hy2(architecture)
+            return
+        choice = self.prompt.choose(
+            "HY2 已经装好了：",
+            ["修改端口，复用或重新生成密码和证书", "删除 HY2 入站", "返回菜单"],
+        )
+        if choice == 0:
+            self.install_hy2(architecture)
+        elif choice == 1:
+            self.remove_hy2(architecture)
+
+    def reality_menu(self, architecture: str) -> None:
+        _, config = self.open_host()
+        if not any(is_reality(item) for item in config.get("inbounds", [])):
+            self.install_reality(architecture)
+            return
+        choice = self.prompt.choose(
+            "VLESS+REALITY 已经装好了：",
+            ["修改端口、伪装站点，复用或重新生成 UUID 和密钥", "关闭 VLESS+REALITY（删除入站）", "返回菜单"],
+        )
+        if choice == 0:
+            self.install_reality(architecture)
+        elif choice == 1:
+            self.remove_reality(architecture)
+
+    def build_profile(self, service: Service, warn=say) -> dict:
+        """Export everything this host's proxy needs, private keys included."""
+        if not service.config.is_file():
+            raise InstallError(
+                f"没有找到 sing-box 配置 {service.config}，"
+                "先在菜单里安装 HY2 或 VLESS+REALITY，或者导入节点信息。"
+            )
+        config = load_config(service.config)
+        files = {}
+        for ref in credential_refs(config):
+            path = credential_path(ref, service.base_dir)
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                warn(f"注意：config 引用的 {ref} 不存在，没有导出。")
+                continue
+            except OSError as error:
+                raise InstallError(f"无法读取 {ref}：{error}") from error
+            if not stat.S_ISREG(info.st_mode):
+                raise InstallError(f"{ref} 不是普通文件，无法导出。")
+            try:
+                files[ref] = encode_file(path.read_bytes())
+            except OSError as error:
+                raise InstallError(f"无法读取 {ref}：{error}") from error
+        address = self.saved_address()
+        if not address:
+            warn(f"注意：{self.layout.report} 里没有记录公网地址，address 留空，导入时再填。")
+        return {
+            "format": PROFILE_FORMAT,
+            "version": PROFILE_VERSION,
+            "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sing_box_version": binary_version(service.binary, self.runner) or "",
+            "address": address,
+            "whitelist": self.current_whitelist(config, warn),
+            "tuning": {"bbr": self.bbr_enabled(), "udp_buffer": self.udp_buffer_enabled()},
+            "reality_public_keys": self.reality_keys(config),
+            "config": config,
+            "files": files,
+        }
+
+    def check_public_keys(self, profile: Profile) -> None:
+        """reality_public_keys is derived, but clients get set up from it, so it must match."""
+        keys = self.reality_keys(profile.config)
+        for label, value in profile.public_keys.items():
+            if label not in keys:
+                say(f"reality_public_keys 里的 {label} 不是 REALITY 入站，已忽略。")
+            elif value != keys[label]:
+                raise InstallError(
+                    f"reality_public_keys.{label} 和 config 里的私钥对不上；"
+                    "换了私钥就删掉这一项或填上新公钥。"
                 )
-                say(f"对接文件：{self.layout.report}（0600）\n")
-                say(report.read_text())
-            return transaction.backup
+
+    def profile_address(self, saved: str, *, compare: bool) -> str:
+        """The public address for relay-info.md; an import onto a new host asks for its own."""
+        if saved:
+            try:
+                literal = ipaddress.ip_address(saved).version == 4
+            except ValueError:
+                literal = False  # a domain follows the host by itself
+            if not compare or not literal:
+                return saved
+            detected = self.detect_address()
+            if detected and detected != saved:
+                say(f"注意：配置里的地址是 {saved}，本机公网 IPv4 是 {detected}，换了机器就用本机的。")
+                return self.address(detected)
+            return saved
+        return self.address(None)
+
+    def plan_profile(
+        self,
+        profile: Profile,
+        service: Service,
+        stage: Path,
+        *,
+        compare_address: bool,
+    ) -> Deployment:
+        """Turn a checked profile into a deployment for this host, staging its files."""
+        config = copy.deepcopy(profile.config)
+        if profile.sing_box_version and profile.sing_box_version != SING_BOX_VERSION:
+            say(
+                f"注意：配置来自 sing-box {profile.sing_box_version}，"
+                f"这里用 {SING_BOX_VERSION} 运行，以 sing-box check 结果为准。"
+            )
+        config_dir = service.config.resolve().parent
+        references = {}
+        for ref in credential_refs(config):
+            references.setdefault(credential_path(ref, service.base_dir), ref)
+        files: list[Change] = []
+        for index, (name, data) in enumerate(profile.files.items()):
+            target = credential_path(name, service.base_dir)
+            if target not in references:
+                say(f"files 里的 {name} 没有被 config 引用，已忽略。")
+                continue
+            try:
+                current = target.read_bytes() if target.is_file() else None
+            except OSError:
+                current = None
+            if current == data:
+                continue
+            # Imported files only land next to the config, never over other system files.
+            if not target.is_relative_to(config_dir):
+                raise InstallError(
+                    f"{name} 不在 {config_dir} 里，导入只写这个目录下的文件；"
+                    "请改用这个目录，或先手动放好内容相同的文件。"
+                )
+            if target.exists() and not target.is_file():
+                raise InstallError(f"{target} 不是普通文件。")
+            source = stage / f"file-{index:03d}"
+            source.write_bytes(data)
+            if current is None:
+                mode, uid, gid = 0o600, service.uid, service.gid
+            else:
+                info = target.stat()
+                mode, uid, gid = stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid
+            files.append(Change(target, source, mode, uid, gid))
+        embedded = {credential_path(name, service.base_dir) for name in profile.files}
+        for target, ref in references.items():
+            if target not in embedded and not target.is_file():
+                raise InstallError(f"config 引用的 {ref} 不在 files 里，本机也没有这个文件。")
+        staged = {change.path: change.source for change in files}
+        for index, inbound in enumerate(config.get("inbounds", [])):
+            label = inbound_label(inbound, index)
+            if (inbound.get("type") == "hysteria2" or is_reality(inbound)) and not guarded(
+                config, inbound.get("tag")
+            ):
+                say(f"注意：入站 {label} 没有拒绝内网地址的路由规则，客户端能访问本机和内网服务。")
+            tls = inbound.get("tls") or {}
+            certificate = credential_path(tls.get("certificate_path"), service.base_dir)
+            key = credential_path(tls.get("key_path"), service.base_dir)
+            if inbound.get("type") == "hysteria2" and tls.get("server_name") and certificate and key:
+                try:
+                    validate_credentials(
+                        self.runner,
+                        staged.get(certificate, certificate),
+                        staged.get(key, key),
+                        tls["server_name"],
+                    )
+                except InstallError as error:
+                    self.signals.checkpoint()
+                    say(f"注意：入站 {label} 的证书校验没通过，中转机可能连不上：{error}")
+        existed = self.layout.whitelist.exists() or self.layout.whitelist_dropin.exists()
+        if profile.whitelist:
+            tag, networks = profile.whitelist
+            hy2_port(config, tag)
+            whitelist = Whitelist(networks, existed, shutil.which("nft") or "")
+        else:
+            tag = None
+            whitelist = Whitelist([], existed, (shutil.which("nft") or "") if existed else "")
+        bbr = False
+        if profile.bbr:
+            bbr, reason, conflicts = self.bbr_check()
+            if not bbr:
+                say(reason)
+            elif conflicts:
+                say("现有配置里设了别的值，开启 BBR 后会被覆盖：\n" + "\n".join(conflicts))
+        udp_buffer: dict = {}
+        if profile.udp_buffer:
+            udp_buffer, reason = self.udp_buffer_check()
+            if not udp_buffer:
+                say(reason)
+        return Deployment(
+            config=config,
+            address=self.profile_address(profile.address, compare=compare_address),
+            files=files,
+            whitelist=whitelist,
+            whitelist_tag=tag,
+            udp_buffer=udp_buffer,
+            bbr=bbr,
+        )
+
+    def apply_profile(
+        self,
+        raw: dict,
+        architecture: str,
+        *,
+        title: str,
+        baseline: dict | None,
+        compare_address: bool = True,
+        show_report: bool = True,
+    ) -> Path:
+        """Deploy a profile: check it all, show what changes, confirm, then deploy."""
+        profile = check_profile(raw)
+        service = discover_service(self.runner, self.layout)
+        check_unmanaged_processes(service, self.layout.at("/proc"))
+        if service.active and not service.config.is_file():
+            raise InstallError("正在运行的服务配置文件缺失，无法安全替换现有配置。")
+        with tempfile.TemporaryDirectory(prefix="auto-proxy-") as directory:
+            stage = Path(directory)
+            plan = self.plan_profile(profile, service, stage, compare_address=compare_address)
+            binary = prepare_binary(self.runner, service, architecture, stage)
+            final = dict(raw, address=plan.address)
+
+            def confirm() -> bool:
+                say("\n将要部署：")
+                for line in describe_plan(plan, profile):
+                    say(f"  {line}")
+                if baseline is not None:
+                    changes = describe_changes(baseline, final)
+                    say("\n和本机现在的配置相比：" if changes else "\n和本机现在的配置相比，config 和文件都没有变化。")
+                    for line in changes[:40]:
+                        say(f"  {line}")
+                    if len(changes) > 40:
+                        say(f"  …还有 {len(changes) - 40} 处")
+                say("")
+                return self.prompt.confirm(f"确认{title}？")
+
+            return self.deploy(
+                plan, service, binary, stage, title=title, confirm=confirm, show_report=show_report
+            )
+
+    def show(self) -> None:
+        service = discover_service(self.runner, self.layout)
+        version = binary_version(service.binary, self.runner)
+        if not service.config.is_file():
+            say(
+                f"sing-box：{version or '未安装'}，还没有配置。"
+                "先在菜单里安装 HY2 或 VLESS+REALITY，或者导入节点信息。"
+            )
+            return
+        config = load_config(service.config)
+        if service.exists:
+            state = "运行中" if service.active else "未运行"
+            autostart = "已设开机自启" if service.enabled == "enabled" else "未设开机自启"
+            say(f"sing-box：{version or '版本未知'}，{state}，{autostart}")
+        else:
+            say(f"sing-box：{version or '未安装'}，没有 {SERVICE}")
+        address = self.saved_address()
+        found = read_whitelist(self.layout.whitelist)
+        if found:
+            whitelist = f"UDP {found[0]} 只放行 {format_networks(found[1])}"
+        else:
+            whitelist = "文件无法识别" if self.layout.whitelist.exists() else "未启用"
+        say(f"配置文件：{service.config}")
+        say(f"公网地址：{address or '没有记录，在菜单里重新配置 HY2 或 VLESS+REALITY 时填写'}")
+        say(f"HY2 白名单：{whitelist}")
+        say(
+            f"TCP BBR：{'已开启' if self.bbr_enabled() else '未开启'}；"
+            f"UDP 缓冲区：{'已调大' if self.udp_buffer_enabled() else '系统默认'}\n"
+        )
+        keys = self.reality_keys(config)
+        say(render_report(address or "<公网地址>", config, service.base_dir, keys))
+        say("私钥不在这里显示；要全部密钥就在菜单里选“导出节点全部信息”。")
+
+    def export_file(self, path: Path, *, force: bool) -> Path:
+        profile = self.build_profile(discover_service(self.runner, self.layout))
+        target = write_export(path, profile_text(profile), force=force)
+        say(f"已导出到 {target}（权限 0600）。文件里有全部私钥和密码，拿走后注意保管。")
+        return target
+
+    def import_file(self, path: Path, architecture: str) -> None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise InstallError(f"无法读取 {path}：{error}") from error
+        except ValueError as error:
+            raise InstallError(f"{path} 不是有效 JSON：{error}") from error
+        profile = check_profile(raw)
+        say(f"读取 {path}：导出时间 {raw.get('exported_at') or '未知'}。")
+        self.check_public_keys(profile)
+        service = discover_service(self.runner, self.layout)
+        baseline = None
+        if service.config.is_file():
+            try:
+                baseline = self.build_profile(service, warn=lambda message: None)
+            except InstallError:
+                pass  # the diff is a courtesy; the import itself checks everything
+        if baseline is not None and profile.same_setup(check_profile(baseline)):
+            say("和本机现有配置一致，不需要导入。")
+            return
+        self.apply_profile(raw, architecture, title="导入", baseline=baseline)
+
+    def run_editor(self, command: list[str], path: Path) -> None:
+        # Ctrl-C belongs to the editor; a hangup or SIGTERM still ends the edit.
+        with self.signals.deferred():
+            try:
+                result = subprocess.run([*command, str(path)], check=False)
+            except OSError as error:
+                raise InstallError(f"无法启动编辑器 {command[0]}：{error}") from error
+        stopped = [signum for signum in self.signals.received if signum != signal.SIGINT]
+        self.signals.received.clear()
+        if stopped:
+            raise InstallError("编辑时收到终止信号，放弃修改。")
+        if result.returncode:
+            raise InstallError(f"编辑器异常退出（{result.returncode}），放弃修改。")
+
+    def edit(self, architecture: str) -> None:
+        """Open the full profile in an editor, then check and deploy what changed."""
+        command = find_editor()
+        service = discover_service(self.runner, self.layout)
+        baseline = self.build_profile(service)
+        original = profile_text(baseline)
+        current = check_profile(baseline)
+        run = self.layout.at("/run")  # tmpfs: the keys never reach a disk
+        with tempfile.TemporaryDirectory(
+            prefix="auto-proxy-edit-", dir=run if run.is_dir() else None
+        ) as directory:
+            path = Path(directory) / "auto-proxy.json"
+            path.write_text(original, encoding="utf-8")
+            while True:
+                self.run_editor(command, path)
+                text = path.read_text(encoding="utf-8")
+                try:
+                    try:
+                        raw = json.loads(text)
+                    except ValueError as error:
+                        raise InstallError(f"不是有效 JSON：{error}") from error
+                    profile = check_profile(raw)
+                    self.check_public_keys(profile)
+                    for name, before, after in (
+                        ("bbr", current.bbr, profile.bbr),
+                        ("udp_buffer", current.udp_buffer, profile.udp_buffer),
+                    ):
+                        if before and not after:
+                            say(f"注意：tuning.{name} 改成 false 不会关闭已开的设置，撤销命令见开启时的输出。")
+                    if text == original or profile.same_setup(current):
+                        say("没有改动。")
+                        return
+                    self.apply_profile(
+                        raw,
+                        architecture,
+                        title="修改",
+                        baseline=baseline,
+                        compare_address=False,
+                        show_report=False,
+                    )
+                    return
+                except InstallError as error:
+                    if self.signals.stop_requested or isinstance(error, InputClosed):
+                        raise
+                    say(f"\n{error}")
+                    if not self.prompt.confirm("回到编辑器继续改？选 n 放弃这次修改", True):
+                        raise InstallError("已放弃修改，原配置没有变。") from None
+
+    def overview(self) -> tuple[list[str], bool, bool]:
+        """Status lines for the menu, and whether HY2 and REALITY inbounds exist."""
+        try:
+            service = discover_service(self.runner, self.layout)
+            config = load_config(service.config) if service.config.is_file() else None
+        except InstallError as error:
+            return [f"状态无法识别：{error}"], False, False
+        if config is None:
+            return ["还没有安装。"], False, False
+        version = binary_version(service.binary, self.runner) or "版本未知"
+        state = "运行中" if service.active else "未运行"
+        bbr = "BBR 已开" if self.bbr_enabled() else "BBR 未开"
+        udp = "UDP 缓冲区已调大" if self.udp_buffer_enabled() else "UDP 缓冲区默认"
+        inbounds = config.get("inbounds", [])
+        hy2 = [inbound for inbound in inbounds if inbound.get("type") == "hysteria2"]
+        reality = [inbound for inbound in inbounds if is_reality(inbound)]
+        found = read_whitelist(self.layout.whitelist)
+        parts = []
+        for inbound in hy2:
+            port = inbound.get("listen_port")
+            limit = f"，白名单 {format_networks(found[1])}" if found and found[0] == port else ""
+            parts.append(f"HY2 UDP {port}{limit}")
+        parts.extend(f"VLESS+REALITY TCP {inbound.get('listen_port')}" for inbound in reality)
+        lines = [
+            f"sing-box {version}，{state}；{bbr}，{udp}",
+            "；".join(parts) or "还没有 HY2 或 VLESS+REALITY 入站",
+        ]
+        return lines, bool(hy2), bool(reality)
+
+    def menu(self, architecture: str) -> None:
+        def export() -> None:
+            path = Path(self.prompt.ask("导出到文件", "node.json"))
+            force = path.exists() or path.is_symlink()
+            if force and not self.prompt.confirm(f"{path} 已存在，覆盖？", False):
+                say("没有导出。")
+                return
+            self.export_file(path, force=force)
+
+        def import_() -> None:
+            name = self.prompt.ask("要导入的文件")
+            if not name:
+                raise InstallError("没有输入文件路径。")
+            self.import_file(Path(name), architecture)
+
+        while True:
+            # Signals that reached a deployment after its last checkpoint: Ctrl-C had nothing
+            # left to cancel, so it must not cancel the next action; SIGTERM still ends here.
+            if any(signum != signal.SIGINT for signum in self.signals.received):
+                raise InstallError("收到信号，已退出。")
+            self.signals.received.clear()
+            lines, has_hy2, has_reality = self.overview()
+            actions = [
+                ("配置 HY2" if has_hy2 else "安装 HY2", lambda: self.hy2_menu(architecture)),
+                (
+                    "配置 VLESS+REALITY" if has_reality else "安装 VLESS+REALITY",
+                    lambda: self.reality_menu(architecture),
+                ),
+                ("配置 HY2 白名单", lambda: self.configure_whitelist(architecture)),
+                ("系统调优（BBR、UDP 缓冲区）", lambda: self.configure_tuning(architecture)),
+                ("查看节点信息", self.show),
+                ("导出节点全部信息（含密钥）", export),
+                ("导入节点信息", import_),
+                ("手动编辑完整配置", lambda: self.edit(architecture)),
+            ]
+            say("\n========== auto_proxy ==========\n" + "\n".join(lines) + "\n")
+            for index, (name, _) in enumerate(actions, 1):
+                say(f"  {index}. {name}")
+            say("  0. 退出\n")
+            answer = self.prompt.ask("选择编号")
+            if answer in ("0", "q"):
+                return
+            if not answer.isdigit() or not 1 <= int(answer) <= len(actions):
+                say("请输入列表里的编号。")
+                continue
+            name, action = actions[int(answer) - 1]
+            try:
+                action()
+            except InstallError as error:
+                if isinstance(error, InputClosed) or any(
+                    signum != signal.SIGINT for signum in self.signals.received
+                ):
+                    raise
+                if self.signals.received:  # Ctrl-C ends this action, not the menu
+                    self.signals.received.clear()
+                    say(f"\n已取消：{error}")
+                else:
+                    say(f"\n{name}没有完成：{error}", file=sys.stderr)
 
 
 def preflight(layout: Layout, runner: Runner) -> str:
     if os.geteuid() != 0:
-        raise InstallError("请使用 sudo bash bash.sh 运行。")
+        raise InstallError("请用 sudo 运行。")
     if platform.system() != "Linux":
         raise InstallError("仅支持 Linux Debian/Ubuntu。")
     release = layout.at("/etc/os-release").read_text()
@@ -2066,35 +3301,26 @@ def preflight(layout: Layout, runner: Runner) -> str:
     return architecture
 
 
+HELP = (
+    "用法：sudo bash bash.sh\n"
+    "运行后是菜单：安装和配置 HY2、VLESS+REALITY，配置 HY2 白名单，系统调优，\n"
+    "查看节点信息，导出和导入节点全部信息（含密钥），手动编辑完整配置。\n"
+    f"sing-box {SING_BOX_VERSION}；支持 Debian/Ubuntu、systemd、amd64/arm64。"
+)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="bash.sh",
-        description=f"交互部署 sing-box {SING_BOX_VERSION} HY2 上游代理，可选 VLESS+REALITY 直连",
-    )
-    parser.add_argument("--address", help="中转机连接的公网 IP 或域名，仍需交互确认")
-    parser.add_argument("--port", type=int, help="HY2 UDP 端口；默认保留旧端口，新装使用 443")
-    parser.add_argument("--sni", help="证书名称；默认保留旧名称，新装使用 hy2.internal")
-    parser.add_argument(
-        "--vless-port", type=int, help="VLESS+REALITY TCP 端口；默认保留旧端口，新装使用 443"
-    )
-    parser.add_argument(
-        "--reality-target", help=f"REALITY 伪装站点；默认保留旧站点，新装使用 {REALITY_TARGET}"
-    )
-    options = parser.parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (["-h"], ["--help"], ["help"]):
+        print(HELP)
+        return 0
+    if argv:
+        say("不需要参数：直接运行 sudo bash bash.sh，在菜单里选。", file=sys.stderr)
+        return 2
     signals = SignalGuard()
     try:
-        if options.address:
-            validate_name(options.address)
-        if options.port is not None:
-            validate_port(options.port)
-        if options.sni:
-            validate_name(options.sni)
-        if options.vless_port is not None:
-            validate_port(options.vless_port)
-        if options.reality_target:
-            validate_site(options.reality_target)
         if not sys.stdin.isatty():
-            raise InstallError("需要交互确认，请在终端中运行 bash.sh。")
+            raise InstallError("菜单需要交互，请在终端里运行。")
         layout, runner = Layout(), Runner()
         architecture = preflight(layout, runner)
         lock_path = layout.at("/run/lock/auto-proxy.lock")
@@ -2103,13 +3329,18 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise InstallError("已有安装进程正在运行，请稍后重试。") from error
+                raise InstallError("已有另一个 bash.sh 正在运行，请稍后重试。") from error
             os.umask(0o077)
             signals.install()
-            say(f"当前目标版本：sing-box {SING_BOX_VERSION}；架构：{architecture}")
-            Installer(runner=runner, layout=layout, signals=signals).install(options, architecture)
+            Installer(runner=runner, layout=layout, signals=signals).menu(architecture)
+    except InputClosed:
+        say("\n已退出。")
     except (InstallError, OSError, ValueError) as error:
-        say(f"安装失败：{error}", file=sys.stderr)
+        if signals.received:
+            plain = str(error).startswith("收到信号")  # Ctrl-C at the menu itself
+            say("\n已退出。" if plain else f"\n已退出：{error}", file=sys.stderr)
+            return 130
+        say(f"出错了：{error}", file=sys.stderr)
         return 1
     finally:
         signals.restore()
