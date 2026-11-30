@@ -5608,7 +5608,7 @@ class Installer:
                 section = sections[section_idx]
                 action = section.actions[action_idx]
                 with tui.suspended():
-                    say(f"\n=== {section.title} > {action.label} ===\n")
+                    say(f"=== {section.title} > {action.label} ===\n")
                     try:
                         action.handler()
                     except InstallError as error:
@@ -5620,20 +5620,16 @@ class Installer:
                             self.signals.received.clear()
                             say(f"\n已取消：{error}")
                         else:
-                            say(f"\n{action.label}没有完成：{error}", file=sys.stderr)
+                            say(f"{action.label}没有完成：{error}", file=sys.stderr)
                     except Exception as error:
                         if any(signum != signal.SIGINT for signum in self.signals.received):
                             raise
                         self.signals.received.clear()
                         say(
-                            f"\n{action.label}出现异常（{type(error).__name__}）：{error}",
+                            f"{action.label}出现异常（{type(error).__name__}）：{error}",
                             file=sys.stderr,
                         )
-                    say("\n按回车返回菜单…")
-                    try:
-                        sys.stdin.readline()
-                    except EOFError:
-                        raise InputClosed("输入已结束，已退出。") from None
+                    say("")
 
 
 @dataclass
@@ -5694,7 +5690,7 @@ def fit_cell(text: str, width: int) -> str:
 
 
 class TUI:
-    """Plain, SSH-friendly split-pane terminal menu using stdlib termios only."""
+    """Plain, SSH-friendly inline split-pane terminal menu using stdlib termios only."""
 
     def __init__(self) -> None:
         self.section_idx = 0
@@ -5702,7 +5698,8 @@ class TUI:
         self.in_submenu = False
         self._fd: int | None = None
         self._saved_termios = None
-        self._in_alt = False
+        self._drawn_lines = 0
+        self._cursor_hidden = False
         self.use_color = not os.environ.get("NO_COLOR")
 
     def _enter_screen(self) -> None:
@@ -5710,17 +5707,28 @@ class TUI:
             self._fd = sys.stdin.fileno()
         self._saved_termios = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l")
-        sys.stdout.flush()
-        self._in_alt = True
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.write("\x1b[?25l")
+            sys.stdout.flush()
+        self._cursor_hidden = True
 
     def _leave_screen(self) -> None:
-        if self._in_alt:
-            sys.stdout.write("\x1b[?25h\x1b[?1049l")
-            sys.stdout.flush()
-            self._in_alt = False
+        seq = ""
+        if self._drawn_lines > 0:
+            size = shutil.get_terminal_size((80, 24))
+            up = min(self._drawn_lines - 1, max(0, size.lines - 1))
+            seq += f"\r\x1b[{up}A\x1b[J" if up > 0 else "\r\x1b[J"
+            self._drawn_lines = 0
+        if self._cursor_hidden:
+            seq += "\x1b[?25h"
+            self._cursor_hidden = False
+        if seq:
+            with contextlib.suppress(OSError, ValueError):
+                sys.stdout.write(seq)
+                sys.stdout.flush()
         if self._fd is not None and self._saved_termios is not None:
-            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_termios)
+            with contextlib.suppress(termios.error, OSError):
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_termios)
             self._saved_termios = None
 
     @contextlib.contextmanager
@@ -5734,10 +5742,20 @@ class TUI:
     @contextlib.contextmanager
     def suspended(self):
         self._leave_screen()
-        try:
-            yield
-        finally:
-            self._enter_screen()
+        yield
+        self._enter_screen()
+
+    def _draw(self, frame: list[str], rows: int) -> None:
+        prefix = "\r"
+        if self._drawn_lines > 1:
+            up = min(self._drawn_lines - 1, max(0, rows - 1))
+            if up > 0:
+                prefix = f"\r\x1b[{up}A"
+        body = "\r\n".join(f"{line}\x1b[K" for line in frame)
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.write(f"{prefix}{body}\x1b[J")
+            sys.stdout.flush()
+        self._drawn_lines = len(frame)
 
     def render_frame(
         self,
@@ -5757,14 +5775,22 @@ class TUI:
         left_count = (len(sec.actions) + 2) if sub_mode else len(sections)
         a_idx = self.sub_idx if sub_idx is None else sub_idx
 
-        tw = max(56, min(cols - 2, 96))
-        lw = max(24, min(30, tw // 3))
-        rw = tw - lw - 1
+        max_tw = max(20, cols - 3)
+        tw = min(max(56, min(cols - 3, 96)), max_tw)
+        lw = max(8, min(30, tw // 3))
+        rw = max(8, tw - lw - 1)
+        tw = lw + 1 + rw
 
         right_lines = [f"[当前概览: {sec.title}]", *sec.overview]
-        body_rows = max(6, min(max(len(right_lines), left_count), max(6, rows - 7)))
+        max_body = max(1, rows - 6)
+        min_body = min(6, max_body)
+        body_rows = max(min_body, min(max(len(right_lines), left_count), max(min_body, rows - 7)))
         if len(right_lines) > body_rows:
-            right_lines = [*right_lines[: body_rows - 1], f"...共 {len(sec.overview)} 项"]
+            right_lines = (
+                right_lines[:1]
+                if body_rows == 1
+                else [*right_lines[: body_rows - 1], f"...共 {len(sec.overview)} 项"]
+            )
 
         left_rows: list[tuple[str, bool]] = []
         if not sub_mode:
@@ -5868,8 +5894,7 @@ class TUI:
                 cols=size.columns,
                 rows=size.lines,
             )
-            sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(frame))
-            sys.stdout.flush()
+            self._draw(frame, size.lines)
             try:
                 key = self._read_key()
             except InterruptedError:
@@ -5962,7 +5987,7 @@ def main(argv: list[str] | None = None) -> int:
     except (InstallError, OSError, ValueError) as error:
         if signals.received:
             plain = str(error).startswith("收到信号")  # Ctrl-C at the menu itself
-            say("\n已退出。" if plain else f"\n已退出：{error}", file=sys.stderr)
+            say("已退出。" if plain else f"\n已退出：{error}", file=sys.stderr)
             return 130
         say(f"出错了：{error}", file=sys.stderr)
         return 1
